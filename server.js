@@ -112,18 +112,18 @@ function spawnYtdlp(args, { timeoutMs = 35000 } = {}) {
   });
 }
 
-/* run yt-dlp: go straight to cookie-authenticated client first to save seconds */
+/* fast metadata fetch: try android_vr first (1-2s), fallback to cookies */
 async function runYtdlp(args, opts = {}) {
   const cookies = getCookieArgs();
-  const attempts = cookies.length > 0
-    ? [
-        ['--force-ipv4', '--extractor-args', 'youtube:player_client=tv_embedded,mweb', ...cookies, ...args],
-        ['--force-ipv4', '--extractor-args', 'youtube:player_client=web,mweb', ...cookies, ...args],
-        ['--force-ipv4', '--extractor-args', 'youtube:player_client=android_vr', ...args],
-      ]
-    : [
-        ['--force-ipv4', '--extractor-args', 'youtube:player_client=android_vr', ...args],
-      ];
+  const attempts = [
+    ['--force-ipv4', '--no-check-certificates', '--extractor-args', 'youtube:player_client=android_vr', ...args],
+    ...(cookies.length > 0
+      ? [
+          ['--force-ipv4', '--no-check-certificates', '--extractor-args', 'youtube:player_client=tv_embedded,mweb', ...cookies, ...args],
+          ['--force-ipv4', '--no-check-certificates', '--extractor-args', 'youtube:player_client=web,mweb', ...cookies, ...args],
+        ]
+      : []),
+  ];
 
   let lastErr;
   for (const cmdArgs of attempts) {
@@ -147,7 +147,6 @@ function buildJob({ type, height, bitrate }) {
     if (!HAS_FFMPEG) {
       return { ext: 'm4a', args: ['-f', 'ba[ext=m4a]/ba/b'] };
     }
-    // fast mp3 conversion using lowest CPU overhead preset
     return {
       ext: 'mp3',
       args: [
