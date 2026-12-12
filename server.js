@@ -18,7 +18,6 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = process.env.PORT || 8787;
 const DIST = path.join(__dirname, 'dist');
 
-/* ---- find yt-dlp: env var -> ./bin -> system PATH ---- */
 function resolveYtdlp() {
   if (process.env.YTDLP_PATH) return process.env.YTDLP_PATH;
   const local = path.join(__dirname, 'bin', process.platform === 'win32' ? 'yt-dlp.exe' : 'yt-dlp');
@@ -27,7 +26,6 @@ function resolveYtdlp() {
 }
 const YTDLP = resolveYtdlp();
 
-/* ---- ffmpeg is only needed for merging high resolutions / mp3 ---- */
 const HAS_FFMPEG = (() => {
   try {
     execFileSync(process.env.FFMPEG_PATH || 'ffmpeg', ['-version'], { stdio: 'ignore' });
@@ -39,7 +37,6 @@ const HAS_FFMPEG = (() => {
 
 const CACHE_DIR = process.env.CACHE_DIR || path.join(os.tmpdir(), 'ytpull-cache');
 
-/* optional cookies.txt -> copy to /tmp so yt-dlp can write back without EROFS */
 function getCookieArgs() {
   if (process.env.COOKIES_FILE && fs.existsSync(process.env.COOKIES_FILE)) {
     const writableCookies = path.join(os.tmpdir(), 'cookies.txt');
@@ -65,6 +62,7 @@ app.use(express.json({ limit: '16kb' }));
 /* ------------------------------------------------------------------ */
 
 const YT_HOSTS = ['youtube.com', 'www.youtube.com', 'm.youtube.com', 'music.youtube.com', 'youtu.be'];
+const infoCache = new Map(); // in-memory metadata cache for instant repeat fetches
 
 function parseVideoId(raw) {
   if (!raw || typeof raw !== 'string') return null;
@@ -93,8 +91,7 @@ function normalisedUrl(raw) {
   return id ? `https://www.youtube.com/watch?v=${id}` : null;
 }
 
-/** run yt-dlp once, no retry logic */
-function spawnYtdlp(args, { timeoutMs = 45000 } = {}) {
+function spawnYtdlp(args, { timeoutMs = 35000 } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(YTDLP, args, { stdio: ['ignore', 'pipe', 'pipe'] });
     let out = '';
@@ -115,14 +112,18 @@ function spawnYtdlp(args, { timeoutMs = 45000 } = {}) {
   });
 }
 
-/* run yt-dlp with automatic PO-Token & client fallback */
+/* run yt-dlp: go straight to cookie-authenticated client first to save seconds */
 async function runYtdlp(args, opts = {}) {
   const cookies = getCookieArgs();
-  const attempts = [
-    ['--extractor-args', 'youtube:player_client=mweb,android_vr', ...args],
-    ['--extractor-args', 'youtube:player_client=tv_embedded,mweb', ...cookies, ...args],
-    ['--extractor-args', 'youtube:player_client=web,mweb', ...cookies, ...args],
-  ];
+  const attempts = cookies.length > 0
+    ? [
+        ['--force-ipv4', '--extractor-args', 'youtube:player_client=tv_embedded,mweb', ...cookies, ...args],
+        ['--force-ipv4', '--extractor-args', 'youtube:player_client=web,mweb', ...cookies, ...args],
+        ['--force-ipv4', '--extractor-args', 'youtube:player_client=android_vr', ...args],
+      ]
+    : [
+        ['--force-ipv4', '--extractor-args', 'youtube:player_client=android_vr', ...args],
+      ];
 
   let lastErr;
   for (const cmdArgs of attempts) {
@@ -138,20 +139,24 @@ async function runYtdlp(args, opts = {}) {
   throw lastErr;
 }
 
-/** one task per cache key so two clicks don't download twice */
 const inflight = new Map();
 
-/** Build the yt-dlp format selector + output extension for a request */
 function buildJob({ type, height, bitrate }) {
   if (type === 'audio') {
     const abr = Math.min(Math.max(parseInt(bitrate, 10) || 192, 48), 320);
-
     if (!HAS_FFMPEG) {
       return { ext: 'm4a', args: ['-f', 'ba[ext=m4a]/ba/b'] };
     }
+    // fast mp3 conversion using lowest CPU overhead preset
     return {
       ext: 'mp3',
-      args: ['-f', 'ba/b', '-x', '--audio-format', 'mp3', '--audio-quality', `${abr}k`],
+      args: [
+        '-f', 'ba[ext=m4a]/ba/b',
+        '-x',
+        '--audio-format', 'mp3',
+        '--audio-quality', `${abr}k`,
+        '--postprocessor-args', 'ffmpeg:-q:a 4 -threads 2',
+      ],
     };
   }
 
@@ -165,13 +170,12 @@ function buildJob({ type, height, bitrate }) {
     ext: 'mp4',
     args: [
       '-f',
-      `bv*[height<=${h}]+ba/b[height<=${h}]/bv*+ba/b`,
+      `bv*[height<=${h}][ext=mp4]+ba[ext=m4a]/b[height<=${h}][ext=mp4]/bv*[height<=${h}]+ba/b[height<=${h}]/b`,
       '--merge-output-format', 'mp4',
     ],
   };
 }
 
-/** Download into the cache folder, return the final file path. */
 async function prepareFile(url, job, key) {
   const target = path.join(CACHE_DIR, `${key}.${job.ext}`);
 
@@ -184,14 +188,17 @@ async function prepareFile(url, job, key) {
   const attempt = (useCookies, clientArg) =>
     new Promise((resolve, reject) => {
       const args = [
+        '--force-ipv4',
         '--extractor-args', clientArg,
         ...job.args,
         ...(useCookies ? cookies : []),
         '--no-playlist',
         '--no-warnings',
-        '--concurrent-fragments', '4',
-        '--retries', '3',
-        '--socket-timeout', '20',
+        '--no-check-certificates',
+        '--concurrent-fragments', '8',
+        '--buffer-size', '16K',
+        '--retries', '2',
+        '--socket-timeout', '15',
         '-o', template,
         url,
       ];
@@ -218,11 +225,14 @@ async function prepareFile(url, job, key) {
     });
 
   const task = (async () => {
-    const plans = [
-      [false, 'youtube:player_client=mweb,android_vr'],
-      [true, 'youtube:player_client=tv_embedded,mweb'],
-      [true, 'youtube:player_client=web,mweb'],
-    ];
+    const plans = cookies.length > 0
+      ? [
+          [true, 'youtube:player_client=tv_embedded,mweb'],
+          [true, 'youtube:player_client=web,mweb'],
+          [false, 'youtube:player_client=android_vr'],
+        ]
+      : [[false, 'youtube:player_client=android_vr']];
+
     let lastErr;
     for (const [useCookies, clientArg] of plans) {
       try {
@@ -248,7 +258,6 @@ async function prepareFile(url, job, key) {
   return task;
 }
 
-/** Serve a file with HTTP Range support so the browser can resume / seek. */
 function sendFileWithRange(req, res, filePath, downloadName) {
   const stat = fs.statSync(filePath);
   const range = req.headers.range;
@@ -311,8 +320,14 @@ app.get('/api/info', async (req, res) => {
     return res.status(400).json({ error: 'That does not look like a YouTube link. Paste a full video URL.' });
   }
 
+  const id = parseVideoId(url);
+  const cached = infoCache.get(id);
+  if (cached && Date.now() - cached.ts < 1000 * 60 * 30) {
+    return res.json(cached.data);
+  }
+
   try {
-    const raw = await runYtdlp(['-J', '--ignore-no-formats-error', '--no-playlist', '--no-warnings', url]);
+    const raw = await runYtdlp(['-J', '--no-playlist', '--no-warnings', url]);
     const d = JSON.parse(raw);
 
     const heights = new Set();
@@ -320,7 +335,7 @@ app.get('/api/info', async (req, res) => {
       if (f.vcodec && f.vcodec !== 'none' && f.height) heights.add(f.height);
     }
 
-    res.json({
+    const payload = {
       id: d.id,
       title: d.title,
       author: d.uploader || d.channel || '',
@@ -335,7 +350,10 @@ app.get('/api/info', async (req, res) => {
         `https://i.ytimg.com/vi/${d.id}/maxresdefault.jpg`,
       heights: heights.size > 0 ? [...heights].sort((a, b) => b - a) : [720, 480, 360],
       isLive: !!d.is_live,
-    });
+    };
+
+    infoCache.set(id, { ts: Date.now(), data: payload });
+    res.json(payload);
   } catch (e) {
     res.status(502).json({ error: cleanError(e.message) });
   }
@@ -359,21 +377,15 @@ app.get('/api/download', async (req, res) => {
     .digest('hex')
     .slice(0, 20);
 
-  let title = 'video';
-  try {
-    const raw = await runYtdlp(['--print', '%(title)s', '--ignore-no-formats-error', '--no-playlist', '--no-warnings', url], {
-      timeoutMs: 20000,
-    });
-    title = raw.trim().split('\n')[0] || 'video';
-  } catch {
-    /* title is cosmetic, never block the download on it */
-  }
+  // Use cached title from /api/info or query param — zero extra yt-dlp spawn!
+  const cachedTitle = infoCache.get(id)?.data?.title;
+  const title = req.query.title || cachedTitle || `ytpull-${id}`;
 
   try {
     const file = await prepareFile(url, job, key);
     sendFileWithRange(req, res, file, safeName(title, job.ext));
   } catch (e) {
-       if (!res.headersSent) res.status(502).json({ error: cleanError(e.message) });
+    if (!res.headersSent) res.status(502).json({ error: cleanError(e.message) });
   }
 });
 
@@ -437,4 +449,3 @@ app.listen(PORT, () => {
   console.log(`  cookies: ${getCookieArgs().length > 0 ? 'loaded' : 'none'}`);
   console.log(`  Created by Sahil Pathak\n`);
 });
- 
