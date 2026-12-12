@@ -115,11 +115,11 @@ function spawnYtdlp(args, { timeoutMs = 45000 } = {}) {
   });
 }
 
-/* run yt-dlp with automatic client fallback */
+/* run yt-dlp with automatic PO-Token & client fallback */
 async function runYtdlp(args, opts = {}) {
   const cookies = getCookieArgs();
   const attempts = [
-    ['--extractor-args', 'youtube:player_client=android_vr,ios', ...args],
+    ['--extractor-args', 'youtube:player_client=mweb,android_vr', ...args],
     ['--extractor-args', 'youtube:player_client=tv_embedded,mweb', ...cookies, ...args],
     ['--extractor-args', 'youtube:player_client=web,mweb', ...cookies, ...args],
   ];
@@ -219,7 +219,7 @@ async function prepareFile(url, job, key) {
 
   const task = (async () => {
     const plans = [
-      [false, 'youtube:player_client=android_vr,ios'],
+      [false, 'youtube:player_client=mweb,android_vr'],
       [true, 'youtube:player_client=tv_embedded,mweb'],
       [true, 'youtube:player_client=web,mweb'],
     ];
@@ -373,67 +373,4 @@ app.get('/api/download', async (req, res) => {
     const file = await prepareFile(url, job, key);
     sendFileWithRange(req, res, file, safeName(title, job.ext));
   } catch (e) {
-    if (!res.headersSent) res.status(502).json({ error: cleanError(e.message) });
-  }
-});
-
-function cleanError(msg) {
-  const m = String(msg || '').replace(/\x1b\[[0-9;]*m/g, '');
-  if (/Private video|unavailable|removed/i.test(m)) return 'This video is private or unavailable.';
-  return m.slice(0, 400) || 'Something went wrong.';
-}
-
-function formatDuration(sec) {
-  const s = Math.max(0, Math.round(sec));
-  const h = Math.floor(s / 3600);
-  const m = Math.floor((s % 3600) / 60);
-  const r = s % 60;
-  return h > 0
-    ? `${h}:${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`
-    : `${m}:${String(r).padStart(2, '0')}`;
-}
-
-/* ------------------------------------------------------------------ */
-/* cache cleaner                                                      */
-/* ------------------------------------------------------------------ */
-
-function sweepCache() {
-  const now = Date.now();
-  for (const name of fs.readdirSync(CACHE_DIR)) {
-    const p = path.join(CACHE_DIR, name);
-    try {
-      if (now - fs.statSync(p).mtimeMs > CACHE_TTL_MS) fs.rmSync(p, { force: true });
-    } catch { /* ignore */ }
-  }
-}
-sweepCache();
-setInterval(sweepCache, 1000 * 60 * 30).unref();
-
-/* ------------------------------------------------------------------ */
-/* the website itself — same server, same port, one URL               */
-/* ------------------------------------------------------------------ */
-
-if (fs.existsSync(DIST)) {
-  app.use(express.static(DIST, { maxAge: '1h', index: false }));
-  app.get(/^\/(?!api\/).*/, (_req, res) => {
-    res.sendFile(path.join(DIST, 'index.html'));
-  });
-} else {
-  app.get('/', (_req, res) => {
-    res
-      .status(200)
-      .type('html')
-      .send(
-        '<pre style="font:14px monospace;padding:24px;background:#08080b;color:#e8e8ee">' +
-          'YTPull API is running.\n\nBut the website has not been built yet.\n\n' +
-          'Run:\n  npm install\n  npm run build\n  npm start\n\n-Created by Sahil Pathak</pre>'
-      );
-  });
-}
-
-app.listen(PORT, () => {
-  console.log(`\n  YTPull running on http://localhost:${PORT}`);
-  console.log(`  yt-dlp: ${YTDLP}  |  ffmpeg: ${HAS_FFMPEG ? 'yes' : 'no (max 720p, m4a audio)'}`);
-  console.log(`  cookies: ${getCookieArgs().length > 0 ? 'loaded' : 'none'}`);
-  console.log(`  Created by Sahil Pathak\n`);
-});
+    if (!res
