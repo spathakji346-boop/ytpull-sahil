@@ -124,7 +124,7 @@ async function runYtdlp(args, opts = {}) {
   try {
     return await spawnYtdlp(full, opts);
   } catch (e) {
-    if (/Sign in to confirm|not a bot/i.test(e.message) && !full.includes('--extractor-args')) {
+    if (/Sign in to confirm|not a bot|Failed to extract/i.test(e.message) && !full.includes('--extractor-args')) {
       return spawnYtdlp(
         ['--extractor-args', 'youtube:player_client=android,web_safari', ...full],
         opts
@@ -222,7 +222,7 @@ async function prepareFile(url, job, key) {
       return await attempt();
     } catch (e) {
       // YouTube sometimes asks a server IP to "confirm you're not a bot"
-      if (/Sign in to confirm|not a bot/i.test(e.message)) {
+      if (/Sign in to confirm|not a bot|Failed to extract/i.test(e.message)) {
         try {
           return await attempt(['--extractor-args', 'youtube:player_client=android,web_safari']);
         } catch (e2) {
