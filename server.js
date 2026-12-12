@@ -51,7 +51,7 @@ function getCookieArgs() {
   return [];
 }
 
-const CACHE_TTL_MS = 1000 * 60 * 60 * 2; // files live 2 hours, then get cleaned up
+const CACHE_TTL_MS = 1000 * 60 * 60 * 2;
 const ALLOWED_ORIGIN = process.env.ALLOWED_ORIGIN || '*';
 
 fs.mkdirSync(CACHE_DIR, { recursive: true });
@@ -119,7 +119,7 @@ function spawnYtdlp(args, { timeoutMs = 45000 } = {}) {
 async function runYtdlp(args, opts = {}) {
   const cookies = getCookieArgs();
   const attempts = [
-    ['--extractor-args', 'youtube:player_client=android_vr', ...args],
+    ['--extractor-args', 'youtube:player_client=android_vr,ios', ...args],
     ['--extractor-args', 'youtube:player_client=tv_embedded,mweb', ...cookies, ...args],
     ['--extractor-args', 'youtube:player_client=web,mweb', ...cookies, ...args],
   ];
@@ -130,7 +130,7 @@ async function runYtdlp(args, opts = {}) {
       return await spawnYtdlp(cmdArgs, opts);
     } catch (e) {
       lastErr = e;
-      if (!/Sign in to confirm|not a bot|Failed to extract|reloaded|age/i.test(e.message)) {
+      if (!/Sign in to confirm|not a bot|Failed to extract|reloaded|format is not available|age/i.test(e.message)) {
         throw e;
       }
     }
@@ -165,7 +165,7 @@ function buildJob({ type, height, bitrate }) {
     ext: 'mp4',
     args: [
       '-f',
-      `bv*[height<=${h}][ext=mp4]+ba[ext=m4a]/bv*[height<=${h}]+ba/b[height<=${h}][ext=mp4]/b[height<=${h}]/b`,
+      `bv*[height<=${h}]+ba/b[height<=${h}]/bv*+ba/b`,
       '--merge-output-format', 'mp4',
     ],
   };
@@ -219,7 +219,7 @@ async function prepareFile(url, job, key) {
 
   const task = (async () => {
     const plans = [
-      [false, 'youtube:player_client=android_vr'],
+      [false, 'youtube:player_client=android_vr,ios'],
       [true, 'youtube:player_client=tv_embedded,mweb'],
       [true, 'youtube:player_client=web,mweb'],
     ];
@@ -229,7 +229,7 @@ async function prepareFile(url, job, key) {
         return await attempt(useCookies, clientArg);
       } catch (e) {
         lastErr = e;
-        if (!/Sign in to confirm|not a bot|Failed to extract|reloaded|age/i.test(e.message)) {
+        if (!/Sign in to confirm|not a bot|Failed to extract|reloaded|format is not available|age/i.test(e.message)) {
           throw e;
         }
       }
@@ -312,7 +312,7 @@ app.get('/api/info', async (req, res) => {
   }
 
   try {
-    const raw = await runYtdlp(['-J', '--no-playlist', '--no-warnings', url]);
+    const raw = await runYtdlp(['-J', '--ignore-no-formats-error', '--no-playlist', '--no-warnings', url]);
     const d = JSON.parse(raw);
 
     const heights = new Set();
@@ -333,7 +333,7 @@ app.get('/api/info', async (req, res) => {
       thumbnail:
         d.thumbnail ||
         `https://i.ytimg.com/vi/${d.id}/maxresdefault.jpg`,
-      heights: [...heights].sort((a, b) => b - a),
+      heights: heights.size > 0 ? [...heights].sort((a, b) => b - a) : [720, 480, 360],
       isLive: !!d.is_live,
     });
   } catch (e) {
@@ -361,7 +361,7 @@ app.get('/api/download', async (req, res) => {
 
   let title = 'video';
   try {
-    const raw = await runYtdlp(['--print', '%(title)s', '--no-playlist', '--no-warnings', url], {
+    const raw = await runYtdlp(['--print', '%(title)s', '--ignore-no-formats-error', '--no-playlist', '--no-warnings', url], {
       timeoutMs: 20000,
     });
     title = raw.trim().split('\n')[0] || 'video';
