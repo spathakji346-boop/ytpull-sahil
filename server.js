@@ -49,10 +49,13 @@ const HAS_FFMPEG = (() => {
 const CACHE_DIR = process.env.CACHE_DIR || path.join(os.tmpdir(), 'ytpull-cache');
 
 /* optional cookies.txt -> unlocks private / age-restricted / bot-checked videos */
-const COOKIE_ARGS =
-  process.env.COOKIES_FILE && fs.existsSync(process.env.COOKIES_FILE)
-    ? ['--cookies', process.env.COOKIES_FILE]
-    : [];
+let COOKIE_ARGS = [];
+if (process.env.COOKIES_FILE && fs.existsSync(process.env.COOKIES_FILE)) {
+  const writableCookies = path.join(os.tmpdir(), 'cookies.txt');
+  fs.copyFileSync(process.env.COOKIES_FILE, writableCookies);
+  COOKIE_ARGS = ['--cookies', writableCookies];
+}
+
 const CACHE_TTL_MS = 1000 * 60 * 60 * 2; // files live 2 hours, then get cleaned up
 const ALLOWED_ORIGIN = process.env.ALLOWED_ORIGIN || '*';
 
