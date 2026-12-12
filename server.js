@@ -121,21 +121,22 @@ function spawnYtdlp(args, { timeoutMs = 45000 } = {}) {
   });
 }
 
-/** run yt-dlp; if YouTube throws a bot-check, retry once with a different player client */
+/* run yt-dlp; try tv_embedded + web clients first so cookies work properly */
 async function runYtdlp(args, opts = {}) {
-  const full = [...COOKIE_ARGS, ...args];
+  const baseArgs = ['--extractor-args', 'youtube:player_client=tv_embedded,web', ...COOKIE_ARGS, ...args];
   try {
-    return await spawnYtdlp(full, opts);
+    return await spawnYtdlp(baseArgs, opts);
   } catch (e) {
-    if (/Sign in to confirm|not a bot|Failed to extract/i.test(e.message) && !full.includes('--extractor-args')) {
+    if (/Sign in to confirm|not a bot|Failed to extract/i.test(e.message)) {
       return spawnYtdlp(
-        ['--extractor-args', 'youtube:player_client=android,web_safari', ...full],
+        ['--extractor-args', 'youtube:player_client=mweb,web', ...COOKIE_ARGS, ...args],
         opts
       );
     }
     throw e;
   }
 }
+
 
 /** one task per cache key so two clicks don't download twice */
 const inflight = new Map();
