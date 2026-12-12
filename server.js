@@ -3,15 +3,6 @@
  * ------------------------------------------------------------
  * Created by Sahil Pathak
  * GitHub: https://github.com/sahilpathak
- *
- * What this file does:
- *   1. /api/info      -> takes a YouTube link, returns title / thumbnail / available qualities
- *   2. /api/download  -> turns that link into a real MP4 or MP3 file
- *   3. /api/health    -> tiny ping endpoint (used by the frontend to check the server is alive)
- *
- * Why a backend is needed at all:
- *   YouTube blocks direct downloads from a browser (CORS + signed URLs + throttling).
- *   yt-dlp running on a server solves the signature and streams the file at full CDN speed.
  */
 
 import express from 'express';
@@ -48,12 +39,16 @@ const HAS_FFMPEG = (() => {
 
 const CACHE_DIR = process.env.CACHE_DIR || path.join(os.tmpdir(), 'ytpull-cache');
 
-/* optional cookies.txt -> unlocks private / age-restricted / bot-checked videos */
-let COOKIE_ARGS = [];
-if (process.env.COOKIES_FILE && fs.existsSync(process.env.COOKIES_FILE)) {
-  const writableCookies = path.join(os.tmpdir(), 'cookies.txt');
-  fs.copyFileSync(process.env.COOKIES_FILE, writableCookies);
-  COOKIE_ARGS = ['--cookies', writableCookies];
+/* optional cookies.txt -> copy to /tmp so yt-dlp can write back without EROFS */
+function getCookieArgs() {
+  if (process.env.COOKIES_FILE && fs.existsSync(process.env.COOKIES_FILE)) {
+    const writableCookies = path.join(os.tmpdir(), 'cookies.txt');
+    if (!fs.existsSync(writableCookies)) {
+      fs.copyFileSync(process.env.COOKIES_FILE, writableCookies);
+    }
+    return ['--cookies', writableCookies];
+  }
+  return [];
 }
 
 const CACHE_TTL_MS = 1000 * 60 * 60 * 2; // files live 2 hours, then get cleaned up
@@ -77,7 +72,6 @@ function parseVideoId(raw) {
   try {
     url = new URL(raw.trim());
   } catch {
-    // people sometimes paste just the id
     if (/^[\w-]{11}$/.test(raw.trim())) return raw.trim();
     return null;
   }
@@ -116,27 +110,27 @@ function spawnYtdlp(args, { timeoutMs = 45000 } = {}) {
     child.on('close', code => {
       clearTimeout(timer);
       if (code === 0) return resolve(out);
-      reject(new Error(err.trim().split('\n').slice(-3).join(' ') || `yt-dlp exited with ${code}`));
+      reject(new Error(err.trim().split('\n').slice(-4).join(' ') || `yt-dlp exited with ${code}`));
     });
   });
 }
 
-/* run yt-dlp; try tv_embedded + web clients first so cookies work properly */
+/* run yt-dlp with cookie-compatible player clients */
 async function runYtdlp(args, opts = {}) {
-  const baseArgs = ['--extractor-args', 'youtube:player_client=tv_embedded,web', ...COOKIE_ARGS, ...args];
+  const cookies = getCookieArgs();
+  const baseArgs = ['--extractor-args', 'youtube:player_client=web,mweb', ...cookies, ...args];
   try {
     return await spawnYtdlp(baseArgs, opts);
   } catch (e) {
-    if (/Sign in to confirm|not a bot|Failed to extract/i.test(e.message)) {
+    if (/Sign in to confirm|not a bot|Failed to extract|age/i.test(e.message)) {
       return spawnYtdlp(
-        ['--extractor-args', 'youtube:player_client=mweb,web', ...COOKIE_ARGS, ...args],
+        ['--extractor-args', 'youtube:player_client=tv_embedded,web', ...cookies, ...args],
         opts
       );
     }
     throw e;
   }
 }
-
 
 /** one task per cache key so two clicks don't download twice */
 const inflight = new Map();
@@ -146,7 +140,6 @@ function buildJob({ type, height, bitrate }) {
   if (type === 'audio') {
     const abr = Math.min(Math.max(parseInt(bitrate, 10) || 192, 48), 320);
 
-    // ffmpeg converts to a clean mp3; without it we hand over the original m4a
     if (!HAS_FFMPEG) {
       return { ext: 'm4a', args: ['-f', 'ba[ext=m4a]/ba/b'] };
     }
@@ -157,7 +150,6 @@ function buildJob({ type, height, bitrate }) {
   }
 
   let h = Math.min(Math.max(parseInt(height, 10) || 720, 144), 2160);
-  // a single progressive file (no merge) is all we can do without ffmpeg
   if (!HAS_FFMPEG) {
     h = Math.min(h, 720);
     return { ext: 'mp4', args: ['-f', `b[height<=${h}][ext=mp4]/b[height<=${h}]/b`] };
@@ -166,7 +158,6 @@ function buildJob({ type, height, bitrate }) {
   return {
     ext: 'mp4',
     args: [
-      // best video up to the requested height + best audio, merged into mp4
       '-f',
       `bv*[height<=${h}][ext=mp4]+ba[ext=m4a]/bv*[height<=${h}]+ba/b[height<=${h}][ext=mp4]/b[height<=${h}]/b`,
       '--merge-output-format', 'mp4',
@@ -181,18 +172,17 @@ async function prepareFile(url, job, key) {
   if (fs.existsSync(target) && fs.statSync(target).size > 0) return target;
   if (inflight.has(key)) return inflight.get(key);
 
-  // yt-dlp appends the real extension itself, so we give it a template
   const template = path.join(CACHE_DIR, `${key}.%(ext)s`);
+  const cookies = getCookieArgs();
 
-  const attempt = (extra = []) =>
+  const attempt = (clientArg = 'youtube:player_client=web,mweb') =>
     new Promise((resolve, reject) => {
       const args = [
-        ...extra,
+        '--extractor-args', clientArg,
         ...job.args,
-        ...COOKIE_ARGS,
+        ...cookies,
         '--no-playlist',
         '--no-warnings',
-        // 4 parallel connections = big speed win on YouTube's DASH fragments
         '--concurrent-fragments', '4',
         '--retries', '3',
         '--socket-timeout', '20',
@@ -213,7 +203,7 @@ async function prepareFile(url, job, key) {
             .split('\n')
             .map(l => l.trim())
             .filter(l => l && !l.startsWith('[') && !/% of/.test(l))
-            .slice(-3)
+            .slice(-4)
             .join(' ');
           return reject(new Error(tail || 'Download failed. The video may be private or region locked.'));
         }
@@ -223,21 +213,15 @@ async function prepareFile(url, job, key) {
 
   const task = (async () => {
     try {
-      return await attempt();
+      return await attempt('youtube:player_client=web,mweb');
     } catch (e) {
-      // YouTube sometimes asks a server IP to "confirm you're not a bot"
-      if (/Sign in to confirm|not a bot|Failed to extract/i.test(e.message)) {
-        try {
-          return await attempt(['--extractor-args', 'youtube:player_client=android,web_safari']);
-        } catch (e2) {
-          throw e2;
-        }
+      if (/Sign in to confirm|not a bot|Failed to extract|age/i.test(e.message)) {
+        return await attempt('youtube:player_client=tv_embedded,web');
       }
       throw e;
     }
   })()
     .catch(err => {
-      // clear half-finished junk for this key
       for (const f of fs.readdirSync(CACHE_DIR)) {
         if (f.startsWith(key + '.')) fs.rmSync(path.join(CACHE_DIR, f), { force: true });
       }
@@ -297,7 +281,13 @@ function safeName(title, ext) {
 /* ------------------------------------------------------------------ */
 
 app.get('/api/health', (_req, res) => {
-  res.json({ ok: true, service: 'ytpull-api', by: 'Sahil Pathak', uptime: process.uptime() });
+  res.json({
+    ok: true,
+    service: 'ytpull-api',
+    by: 'Sahil Pathak',
+    cookiesLoaded: getCookieArgs().length > 0,
+    uptime: process.uptime(),
+  });
 });
 
 app.get('/api/info', async (req, res) => {
@@ -310,7 +300,6 @@ app.get('/api/info', async (req, res) => {
     const raw = await runYtdlp(['-J', '--no-playlist', '--no-warnings', url]);
     const d = JSON.parse(raw);
 
-    // collect every video height we can actually deliver
     const heights = new Set();
     for (const f of d.formats || []) {
       if (f.vcodec && f.vcodec !== 'none' && f.height) heights.add(f.height);
@@ -375,12 +364,8 @@ app.get('/api/download', async (req, res) => {
 
 function cleanError(msg) {
   const m = String(msg || '').replace(/\x1b\[[0-9;]*m/g, '');
-  if (/Sign in to confirm|bot/i.test(m)) {
-    return 'YouTube asked this server to verify it is not a bot. Add cookies.txt to the server (see README) and retry.';
-  }
   if (/Private video|unavailable|removed/i.test(m)) return 'This video is private or unavailable.';
-  if (/age/i.test(m)) return 'This video is age-restricted. The server needs a cookies.txt file (see README).';
-  return m.slice(0, 300) || 'Something went wrong.';
+  return m.slice(0, 400) || 'Something went wrong.';
 }
 
 function formatDuration(sec) {
@@ -415,7 +400,6 @@ setInterval(sweepCache, 1000 * 60 * 30).unref();
 
 if (fs.existsSync(DIST)) {
   app.use(express.static(DIST, { maxAge: '1h', index: false }));
-  // every route that is not /api/* falls back to the single page app
   app.get(/^\/(?!api\/).*/, (_req, res) => {
     res.sendFile(path.join(DIST, 'index.html'));
   });
@@ -435,5 +419,6 @@ if (fs.existsSync(DIST)) {
 app.listen(PORT, () => {
   console.log(`\n  YTPull running on http://localhost:${PORT}`);
   console.log(`  yt-dlp: ${YTDLP}  |  ffmpeg: ${HAS_FFMPEG ? 'yes' : 'no (max 720p, m4a audio)'}`);
+  console.log(`  cookies: ${getCookieArgs().length > 0 ? 'loaded' : 'none'}`);
   console.log(`  Created by Sahil Pathak\n`);
 });
