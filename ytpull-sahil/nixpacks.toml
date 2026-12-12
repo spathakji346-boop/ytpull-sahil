@@ -1,0 +1,14 @@
+# Railway / Nixpacks build config
+# ffmpeg is required for 1080p+ merging and mp3 conversion.
+
+[phases.setup]
+aptPkgs = ["ffmpeg", "python3", "curl"]
+
+[phases.install]
+cmds = ["npm install"]
+
+[phases.build]
+cmds = ["npm run build"]
+
+[start]
+cmd = "npm start"
