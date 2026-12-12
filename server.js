@@ -115,21 +115,27 @@ function spawnYtdlp(args, { timeoutMs = 45000 } = {}) {
   });
 }
 
-/* run yt-dlp with cookie-compatible player clients */
+/* run yt-dlp with automatic client fallback */
 async function runYtdlp(args, opts = {}) {
   const cookies = getCookieArgs();
-  const baseArgs = ['--extractor-args', 'youtube:player_client=web,mweb', ...cookies, ...args];
-  try {
-    return await spawnYtdlp(baseArgs, opts);
-  } catch (e) {
-    if (/Sign in to confirm|not a bot|Failed to extract|age/i.test(e.message)) {
-      return spawnYtdlp(
-        ['--extractor-args', 'youtube:player_client=tv_embedded,web', ...cookies, ...args],
-        opts
-      );
+  const attempts = [
+    ['--extractor-args', 'youtube:player_client=android_vr', ...args],
+    ['--extractor-args', 'youtube:player_client=tv_embedded,mweb', ...cookies, ...args],
+    ['--extractor-args', 'youtube:player_client=web,mweb', ...cookies, ...args],
+  ];
+
+  let lastErr;
+  for (const cmdArgs of attempts) {
+    try {
+      return await spawnYtdlp(cmdArgs, opts);
+    } catch (e) {
+      lastErr = e;
+      if (!/Sign in to confirm|not a bot|Failed to extract|reloaded|age/i.test(e.message)) {
+        throw e;
+      }
     }
-    throw e;
   }
+  throw lastErr;
 }
 
 /** one task per cache key so two clicks don't download twice */
@@ -175,12 +181,12 @@ async function prepareFile(url, job, key) {
   const template = path.join(CACHE_DIR, `${key}.%(ext)s`);
   const cookies = getCookieArgs();
 
-  const attempt = (clientArg = 'youtube:player_client=web,mweb') =>
+  const attempt = (useCookies, clientArg) =>
     new Promise((resolve, reject) => {
       const args = [
         '--extractor-args', clientArg,
         ...job.args,
-        ...cookies,
+        ...(useCookies ? cookies : []),
         '--no-playlist',
         '--no-warnings',
         '--concurrent-fragments', '4',
@@ -205,21 +211,30 @@ async function prepareFile(url, job, key) {
             .filter(l => l && !l.startsWith('[') && !/% of/.test(l))
             .slice(-4)
             .join(' ');
-          return reject(new Error(tail || 'Download failed. The video may be private or region locked.'));
+          return reject(new Error(tail || 'Download failed.'));
         }
         resolve(target);
       });
     });
 
   const task = (async () => {
-    try {
-      return await attempt('youtube:player_client=web,mweb');
-    } catch (e) {
-      if (/Sign in to confirm|not a bot|Failed to extract|age/i.test(e.message)) {
-        return await attempt('youtube:player_client=tv_embedded,web');
+    const plans = [
+      [false, 'youtube:player_client=android_vr'],
+      [true, 'youtube:player_client=tv_embedded,mweb'],
+      [true, 'youtube:player_client=web,mweb'],
+    ];
+    let lastErr;
+    for (const [useCookies, clientArg] of plans) {
+      try {
+        return await attempt(useCookies, clientArg);
+      } catch (e) {
+        lastErr = e;
+        if (!/Sign in to confirm|not a bot|Failed to extract|reloaded|age/i.test(e.message)) {
+          throw e;
+        }
       }
-      throw e;
     }
+    throw lastErr;
   })()
     .catch(err => {
       for (const f of fs.readdirSync(CACHE_DIR)) {
