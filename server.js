@@ -124,7 +124,7 @@ function detectMedia(raw) {
   return null;
 }
 
-function spawnYtdlp(args, { timeoutMs = 40000 } = {}) {
+function spawnYtdlp(args, { timeoutMs = 45000 } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(YTDLP, args, { stdio: ['ignore', 'pipe', 'pipe'] });
     let out = '';
@@ -145,7 +145,7 @@ function spawnYtdlp(args, { timeoutMs = 40000 } = {}) {
   });
 }
 
-async function runYtdlp(args, { platform = 'youtube', timeoutMs = 40000 } = {}) {
+async function runYtdlp(args, { platform = 'youtube', timeoutMs = 45000 } = {}) {
   if (platform !== 'youtube') {
     return await spawnYtdlp(
       [
@@ -164,10 +164,9 @@ async function runYtdlp(args, { platform = 'youtube', timeoutMs = 40000 } = {}) 
     ...(cookies.length > 0
       ? [
           ['--force-ipv4', '--no-check-certificates', '--extractor-args', 'youtube:player_client=tv_embedded,mweb', ...cookies, ...args],
-          ['--force-ipv4', '--no-check-certificates', '--extractor-args', 'youtube:player_client=web_creator,mweb', ...cookies, ...args],
+          ['--force-ipv4', '--no-check-certificates', '--extractor-args', 'youtube:player_client=web,mweb', ...cookies, ...args],
         ]
       : []),
-    ['--force-ipv4', '--no-check-certificates', '--extractor-args', 'youtube:player_client=ios', ...args],
     ['--force-ipv4', '--no-check-certificates', '--extractor-args', 'youtube:player_client=android_vr', ...args],
   ];
 
@@ -177,7 +176,7 @@ async function runYtdlp(args, { platform = 'youtube', timeoutMs = 40000 } = {}) 
       return await spawnYtdlp(cmdArgs, { timeoutMs });
     } catch (e) {
       lastErr = e;
-      if (!/Sign in to confirm|not a bot|Failed to extract|reloaded|format is not available|age/i.test(e.message)) {
+      if (!/Sign in to confirm|not a bot|Failed to extract|reloaded|format is not available|age|403/i.test(e.message)) {
         throw e;
       }
     }
@@ -245,10 +244,12 @@ async function prepareFile(media, job, key) {
         '--no-playlist',
         '--no-warnings',
         '--no-check-certificates',
-        '--concurrent-fragments', '8',
+        '--no-part',
+        '--concurrent-fragments', '4',
         '--buffer-size', '16K',
-        '--retries', '2',
-        '--socket-timeout', '15',
+        '--retries', '3',
+        '--fragment-retries', '3',
+        '--socket-timeout', '20',
         '-o', template,
         media.url,
       ];
@@ -286,10 +287,9 @@ async function prepareFile(media, job, key) {
       ...(cookies.length > 0
         ? [
             ['--extractor-args', 'youtube:player_client=tv_embedded,mweb', ...cookies],
-            ['--extractor-args', 'youtube:player_client=web_creator,mweb', ...cookies],
+            ['--extractor-args', 'youtube:player_client=web,mweb', ...cookies],
           ]
         : []),
-      ['--extractor-args', 'youtube:player_client=ios'],
       ['--extractor-args', 'youtube:player_client=android_vr'],
     ];
 
@@ -299,7 +299,7 @@ async function prepareFile(media, job, key) {
         return await attempt(planArgs);
       } catch (e) {
         lastErr = e;
-        if (!/Sign in to confirm|not a bot|Failed to extract|reloaded|format is not available|age/i.test(e.message)) {
+        if (!/Sign in to confirm|not a bot|Failed to extract|reloaded|format is not available|age|403/i.test(e.message)) {
           throw e;
         }
       }
