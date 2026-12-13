@@ -15,7 +15,7 @@ import {
   ExternalLink,
 } from 'lucide-react'
 import type { VideoInfo } from '../lib/api'
-import { buildDownloadUrl, formatViews } from '../lib/api'
+import { formatViews } from '../lib/api'
 import { downloadWithProgress, prettyBytes, type Progress } from '../lib/download'
 
 type Props = {
@@ -58,13 +58,15 @@ export function ResultCard({ info, onToast }: Props) {
     const base =
       info.title.replace(/[\\/:*?"<>|]+/g, '').trim().slice(0, 80) || 'ytpull'
     const filename = `${base}.${ext}`
-    const url = buildDownloadUrl({
-      url: info.url,
+
+    const params = new URLSearchParams({
+      url: info.url || info.id,
       type: tab,
-      height,
-      bitrate,
+      height: String(height),
+      bitrate: String(bitrate),
       title: info.title,
     })
+    const url = `/api/download?${params.toString()}`
 
     const ctrl = new AbortController()
     abortRef.current = ctrl
@@ -257,7 +259,7 @@ export function ResultCard({ info, onToast }: Props) {
                   onClick={() => setBitrate(b)}
                   className={`rounded-xl border px-3.5 py-2 text-xs font-medium transition ${
                     active
-                      ? 'border-rose-500/70 bg-rose-500/15 text-white'
+                      ? 'border-rose-500/70 bg-rose-500/15 text-white shadow-inner shadow-rose-500/10'
                       : 'border-white/10 bg-white/[0.02] text-zinc-400 hover:border-white/20 hover:text-white'
                   }`}
                 >
