@@ -54,11 +54,19 @@ function getCookieArgs() {
 }
 
 function getYoutubeBaseArgs() {
+  const cookies = getCookieArgs();
+  if (cookies.length > 0) {
+    return [
+      '--no-check-certificates',
+      '--js-runtimes', `node:${process.execPath}`,
+      '--extractor-args', 'youtube:player_client=web,mweb',
+      ...cookies,
+    ];
+  }
   return [
     '--no-check-certificates',
     '--js-runtimes', `node:${process.execPath}`,
-    '--extractor-args', 'youtube:player_client=android,web_safari,tv_embedded',
-    ...getCookieArgs(),
+    '--extractor-args', 'youtube:player_client=android,ios',
   ];
 }
 
