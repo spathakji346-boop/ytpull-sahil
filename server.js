@@ -124,7 +124,7 @@ function detectMedia(raw) {
   return null;
 }
 
-function spawnYtdlp(args, { timeoutMs = 45000 } = {}) {
+function spawnYtdlp(args, { timeoutMs = 55000 } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(YTDLP, args, { stdio: ['ignore', 'pipe', 'pipe'] });
     let out = '';
@@ -145,7 +145,7 @@ function spawnYtdlp(args, { timeoutMs = 45000 } = {}) {
   });
 }
 
-async function runYtdlp(args, { platform = 'youtube', timeoutMs = 45000 } = {}) {
+async function runYtdlp(args, { platform = 'youtube', timeoutMs = 55000 } = {}) {
   if (platform !== 'youtube') {
     return await spawnYtdlp(
       [
@@ -164,7 +164,7 @@ async function runYtdlp(args, { platform = 'youtube', timeoutMs = 45000 } = {}) 
     ...(cookies.length > 0
       ? [
           ['--force-ipv4', '--no-check-certificates', '--extractor-args', 'youtube:player_client=tv_embedded,mweb', ...cookies, ...args],
-          ['--force-ipv4', '--no-check-certificates', '--extractor-args', 'youtube:player_client=web,mweb', ...cookies, ...args],
+          ['--force-ipv4', '--no-check-certificates', '--extractor-args', 'youtube:player_client=web_creator,mweb', ...cookies, ...args],
         ]
       : []),
     ['--force-ipv4', '--no-check-certificates', '--extractor-args', 'youtube:player_client=android_vr', ...args],
@@ -186,17 +186,21 @@ async function runYtdlp(args, { platform = 'youtube', timeoutMs = 45000 } = {}) 
 
 const inflight = new Map();
 
-function buildJob({ type, height, platform }) {
+function buildJob({ type, height, bitrate, platform }) {
   if (type === 'audio') {
-    if (platform === 'youtube') {
-      return { ext: 'm4a', args: ['-f', 'ba[ext=m4a]/ba/b'] };
-    }
+    const abr = Math.min(Math.max(parseInt(bitrate, 10) || 128, 64), 320);
     if (!HAS_FFMPEG) {
-      return { ext: 'm4a', args: ['-f', 'ba/b'] };
+      return { ext: 'm4a', args: ['-f', 'ba[ext=m4a]/ba/b'] };
     }
     return {
       ext: 'mp3',
-      args: ['-x', '--audio-format', 'mp3', '--audio-quality', '192k'],
+      args: [
+        '-f', 'ba/b[height<=360]/b',
+        '-x',
+        '--audio-format', 'mp3',
+        '--audio-quality', `${abr}k`,
+        '--postprocessor-args', 'ffmpeg:-q:a 5 -threads 2',
+      ],
     };
   }
 
@@ -287,7 +291,7 @@ async function prepareFile(media, job, key) {
       ...(cookies.length > 0
         ? [
             ['--extractor-args', 'youtube:player_client=tv_embedded,mweb', ...cookies],
-            ['--extractor-args', 'youtube:player_client=web,mweb', ...cookies],
+            ['--extractor-args', 'youtube:player_client=web_creator,mweb', ...cookies],
           ]
         : []),
       ['--extractor-args', 'youtube:player_client=android_vr'],
@@ -489,6 +493,7 @@ app.get('/api/download', async (req, res) => {
   const job = buildJob({
     type,
     height: req.query.height,
+    bitrate: req.query.bitrate,
     platform: media.platform,
   });
 
@@ -505,6 +510,7 @@ app.get('/api/download', async (req, res) => {
     const file = await prepareFile(media, job, key);
     sendFileWithRange(req, res, file, safeName(title, job.ext));
   } catch (e) {
+    console.error('[download error]', e.message);
     if (!res.headersSent) res.status(502).json({ error: cleanError(e.message, media.platform) });
   }
 });
