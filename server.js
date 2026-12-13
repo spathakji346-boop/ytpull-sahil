@@ -11,6 +11,8 @@ import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { pipeline } from 'node:stream/promises';
+import { Readable } from 'node:stream';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = process.env.PORT || 8787;
@@ -197,6 +199,51 @@ async function fetchYoutubeOembed(media) {
   };
 }
 
+/* Fallback via Cobalt public instances when Render datacenter IP is blocked by YouTube */
+const COBALT_NODES = [
+  'https://cobalt-api.kwiatekmiki.com/',
+  'https://cobalt.api.timelessnesses.me/',
+  'https://api.cobalt.best/',
+];
+
+async function fetchViaCobalt(media, { type, height, bitrate }, targetPath) {
+  const body = {
+    url: media.url,
+    downloadMode: type === 'audio' ? 'audio' : 'auto',
+    audioFormat: 'mp3',
+    audioBitrate: String(bitrate || 128),
+    videoQuality: String(height || 720),
+    filenameStyle: 'basic',
+  };
+
+  for (const nodeUrl of COBALT_NODES) {
+    try {
+      const res = await fetch(nodeUrl, {
+        method: 'POST',
+        headers: {
+          Accept: 'application/json',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(12000),
+      });
+      if (!res.ok) continue;
+      const data = await res.json();
+      if (data && data.url) {
+        const fileRes = await fetch(data.url, { signal: AbortSignal.timeout(60000) });
+        if (!fileRes.ok || !fileRes.body) continue;
+        await pipeline(Readable.fromWeb(fileRes.body), fs.createWriteStream(targetPath));
+        if (fs.existsSync(targetPath) && fs.statSync(targetPath).size > 0) {
+          return targetPath;
+        }
+      }
+    } catch {
+      /* try next cobalt node */
+    }
+  }
+  throw new Error('Could not fetch media stream from YouTube.');
+}
+
 const inflight = new Map();
 
 function buildJob({ type, height, bitrate, platform }) {
@@ -249,7 +296,7 @@ function buildJob({ type, height, bitrate, platform }) {
   };
 }
 
-async function prepareFile(media, job, key) {
+async function prepareFile(media, job, key, rawOpts) {
   const target = path.join(CACHE_DIR, `${key}.${job.ext}`);
 
   if (fs.existsSync(target) && fs.statSync(target).size > 0) return target;
@@ -321,7 +368,11 @@ async function prepareFile(media, job, key) {
         lastErr = e;
       }
     }
-    throw lastErr;
+
+    // If yt-dlp is blocked on Render IP, fall back to Cobalt stream nodes
+    return await fetchViaCobalt(media, rawOpts, target).catch(() => {
+      throw lastErr;
+    });
   })()
     .catch(err => {
       for (const f of fs.readdirSync(CACHE_DIR)) {
@@ -509,10 +560,13 @@ app.get('/api/download', async (req, res) => {
   }
 
   const type = req.query.type === 'audio' ? 'audio' : 'video';
-  const job = buildJob({
+  const rawOpts = {
     type,
     height: req.query.height,
     bitrate: req.query.bitrate,
+  };
+  const job = buildJob({
+    ...rawOpts,
     platform: media.platform,
   });
 
@@ -526,7 +580,7 @@ app.get('/api/download', async (req, res) => {
   const title = req.query.title || cachedTitle || `ytpull-${media.id}`;
 
   try {
-    const file = await prepareFile(media, job, key);
+    const file = await prepareFile(media, job, key, rawOpts);
     sendFileWithRange(req, res, file, safeName(title, job.ext));
   } catch (e) {
     console.error('[download error]', e.message);
