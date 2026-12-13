@@ -53,6 +53,22 @@ const COOKIE_ARGS =
   process.env.COOKIES_FILE && fs.existsSync(process.env.COOKIES_FILE)
     ? ['--cookies', process.env.COOKIES_FILE]
     : [];
+
+/* optional proxy -> routes yt-dlp traffic through a residential proxy if configured */
+const PROXY_ARGS =
+  process.env.YTDLP_PROXY && process.env.YTDLP_PROXY.trim()
+    ? ['--proxy', process.env.YTDLP_PROXY.trim()]
+    : [];
+
+/* base runtime flags so yt-dlp can solve YouTube's JS challenges cleanly */
+const BASE_ARGS = [
+  '--no-check-certificates',
+  '--force-ipv4',
+  '--js-runtimes', `node:${process.execPath}`,
+  ...PROXY_ARGS,
+  ...COOKIE_ARGS,
+];
+
 const CACHE_TTL_MS = 1000 * 60 * 60 * 2; // files live 2 hours, then get cleaned up
 const ALLOWED_ORIGIN = process.env.ALLOWED_ORIGIN || '*';
 
@@ -118,13 +134,16 @@ function spawnYtdlp(args, { timeoutMs = 45000 } = {}) {
   });
 }
 
-/** run yt-dlp; if YouTube throws a bot-check, retry once with a different player client */
+/** run yt-dlp; if YouTube throws a bot-check or player error, retry with tv_embedded client */
 async function runYtdlp(args, opts = {}) {
-  const full = [...COOKIE_ARGS, ...args];
+  const full = [...BASE_ARGS, ...args];
   try {
-    return await spawnYtdlp(full, opts);
+    return await spawnYtdlp(
+      ['--extractor-args', 'youtube:player_client=tv_embedded,mediaconnect', ...full],
+      opts
+    );
   } catch (e) {
-    if (/Sign in to confirm|not a bot/i.test(e.message) && !full.includes('--extractor-args')) {
+    if (/Sign in to confirm|not a bot|player response/i.test(e.message)) {
       return spawnYtdlp(
         ['--extractor-args', 'youtube:player_client=android,web_safari', ...full],
         opts
@@ -185,7 +204,7 @@ async function prepareFile(url, job, key) {
       const args = [
         ...extra,
         ...job.args,
-        ...COOKIE_ARGS,
+        ...BASE_ARGS,
         '--no-playlist',
         '--no-warnings',
         // 4 parallel connections = big speed win on YouTube's DASH fragments
@@ -219,10 +238,10 @@ async function prepareFile(url, job, key) {
 
   const task = (async () => {
     try {
-      return await attempt();
+      return await attempt(['--extractor-args', 'youtube:player_client=tv_embedded,mediaconnect']);
     } catch (e) {
       // YouTube sometimes asks a server IP to "confirm you're not a bot"
-      if (/Sign in to confirm|not a bot/i.test(e.message)) {
+      if (/Sign in to confirm|not a bot|player response/i.test(e.message)) {
         try {
           return await attempt(['--extractor-args', 'youtube:player_client=android,web_safari']);
         } catch (e2) {
@@ -293,7 +312,14 @@ function safeName(title, ext) {
 /* ------------------------------------------------------------------ */
 
 app.get('/api/health', (_req, res) => {
-  res.json({ ok: true, service: 'ytpull-api', by: 'Sahil Pathak', uptime: process.uptime() });
+  res.json({
+    ok: true,
+    service: 'ytpull-api',
+    by: 'Sahil Pathak',
+    cookies: COOKIE_ARGS.length > 0,
+    proxy: PROXY_ARGS.length > 0,
+    uptime: process.uptime(),
+  });
 });
 
 app.get('/api/info', async (req, res) => {
