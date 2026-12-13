@@ -1,6 +1,5 @@
 /**
  * YTPull API — All-in-One Media Downloader (YouTube, Instagram, Snapchat)
- * -----------------------------------------------------------------------
  * Created by Sahil Pathak
  */
 
@@ -55,10 +54,6 @@ fs.mkdirSync(CACHE_DIR, { recursive: true });
 const app = express();
 app.use(cors({ origin: ALLOWED_ORIGIN }));
 app.use(express.json({ limit: '16kb' }));
-
-/* ------------------------------------------------------------------ */
-/* helpers                                                            */
-/* ------------------------------------------------------------------ */
 
 const YT_HOSTS = ['youtube.com', 'www.youtube.com', 'm.youtube.com', 'music.youtube.com', 'youtu.be'];
 const IG_HOSTS = ['instagram.com', 'www.instagram.com', 'm.instagram.com', 'instagr.am'];
@@ -124,7 +119,7 @@ function detectMedia(raw) {
   return null;
 }
 
-function spawnYtdlp(args, { timeoutMs = 55000 } = {}) {
+function spawnYtdlp(args, { timeoutMs = 25000 } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(YTDLP, args, { stdio: ['ignore', 'pipe', 'pipe'] });
     let out = '';
@@ -145,7 +140,7 @@ function spawnYtdlp(args, { timeoutMs = 55000 } = {}) {
   });
 }
 
-async function runYtdlp(args, { platform = 'youtube', timeoutMs = 55000 } = {}) {
+async function runYtdlp(args, { platform = 'youtube', timeoutMs = 25000 } = {}) {
   if (platform !== 'youtube') {
     return await spawnYtdlp(
       [
@@ -161,10 +156,11 @@ async function runYtdlp(args, { platform = 'youtube', timeoutMs = 55000 } = {}) 
 
   const cookies = getCookieArgs();
   const attempts = [
+    ['--force-ipv4', '--no-check-certificates', ...args],
     ...(cookies.length > 0
       ? [
+          ['--force-ipv4', '--no-check-certificates', ...cookies, ...args],
           ['--force-ipv4', '--no-check-certificates', '--extractor-args', 'youtube:player_client=tv_embedded,mweb', ...cookies, ...args],
-          ['--force-ipv4', '--no-check-certificates', '--extractor-args', 'youtube:player_client=web_creator,mweb', ...cookies, ...args],
         ]
       : []),
     ['--force-ipv4', '--no-check-certificates', '--extractor-args', 'youtube:player_client=android_vr', ...args],
@@ -288,10 +284,11 @@ async function prepareFile(media, job, key) {
     }
 
     const plans = [
+      [],
       ...(cookies.length > 0
         ? [
+            [...cookies],
             ['--extractor-args', 'youtube:player_client=tv_embedded,mweb', ...cookies],
-            ['--extractor-args', 'youtube:player_client=web_creator,mweb', ...cookies],
           ]
         : []),
       ['--extractor-args', 'youtube:player_client=android_vr'],
@@ -370,10 +367,6 @@ function safeName(title, ext) {
   return `${base}.${ext}`;
 }
 
-/* ------------------------------------------------------------------ */
-/* routes                                                             */
-/* ------------------------------------------------------------------ */
-
 app.get('/api/health', (_req, res) => {
   res.json({
     ok: true,
@@ -430,7 +423,7 @@ app.get('/api/search', async (req, res) => {
 });
 
 app.get('/api/info', async (req, res) => {
-  const media = detectMedia(req.query.url);
+  const media = detectMedia(req.query.url || req.query.videoId);
   if (!media) {
     return res.status(400).json({
       error: 'Paste a valid YouTube, Instagram, or Snapchat link — or type a song name to search.',
@@ -484,7 +477,7 @@ app.get('/api/info', async (req, res) => {
 });
 
 app.get('/api/download', async (req, res) => {
-  const media = detectMedia(req.query.url);
+  const media = detectMedia(req.query.url || req.query.videoId);
   if (!media) {
     return res.status(400).json({ error: 'Invalid YouTube, Instagram, or Snapchat link.' });
   }
@@ -539,25 +532,19 @@ function formatDuration(sec) {
     : `${m}:${String(r).padStart(2, '0')}`;
 }
 
-/* ------------------------------------------------------------------ */
-/* cache cleaner                                                      */
-/* ------------------------------------------------------------------ */
-
 function sweepCache() {
   const now = Date.now();
   for (const name of fs.readdirSync(CACHE_DIR)) {
     const p = path.join(CACHE_DIR, name);
     try {
       if (now - fs.statSync(p).mtimeMs > CACHE_TTL_MS) fs.rmSync(p, { force: true });
-    } catch { /* ignore */ }
+    } catch {
+      /* ignore */
+    }
   }
 }
 sweepCache();
 setInterval(sweepCache, 1000 * 60 * 30).unref();
-
-/* ------------------------------------------------------------------ */
-/* the website itself — same server, same port, one URL               */
-/* ------------------------------------------------------------------ */
 
 if (fs.existsSync(DIST)) {
   app.use(express.static(DIST, { maxAge: '1h', index: false }));
