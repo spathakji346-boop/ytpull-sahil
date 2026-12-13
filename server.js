@@ -55,18 +55,12 @@ function getCookieArgs() {
 
 function getYoutubeBaseArgs() {
   const cookies = getCookieArgs();
-  if (cookies.length > 0) {
-    return [
-      '--no-check-certificates',
-      '--js-runtimes', `node:${process.execPath}`,
-      '--extractor-args', 'youtube:player_client=web,mweb',
-      ...cookies,
-    ];
-  }
   return [
     '--no-check-certificates',
+    '--force-ipv4',
     '--js-runtimes', `node:${process.execPath}`,
-    '--extractor-args', 'youtube:player_client=android,ios',
+    '--extractor-args', 'youtube:player_client=tv_embedded,web_safari,web',
+    ...cookies,
   ];
 }
 
@@ -169,6 +163,7 @@ async function runYtdlp(args, { platform = 'youtube', timeoutMs = 20000 } = {}) 
     return await spawnYtdlp(
       [
         '--no-check-certificates',
+        '--force-ipv4',
         '--user-agent',
         'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
         ...args,
@@ -264,6 +259,7 @@ async function prepareFile(media, job, key) {
       ? getYoutubeBaseArgs()
       : [
           '--no-check-certificates',
+          '--force-ipv4',
           '--user-agent',
           'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
         ];
@@ -292,6 +288,7 @@ async function prepareFile(media, job, key) {
     child.on('close', code => {
       const exists = fs.existsSync(target) && fs.statSync(target).size > 0;
       if (code !== 0 || !exists) {
+        console.error('[yt-dlp raw stderr]', err);
         const tail = err
           .replace(/\x1b\[[0-9;]*m/g, '')
           .split('\n')
@@ -365,12 +362,17 @@ function safeName(title, ext) {
 }
 
 app.get('/api/health', (_req, res) => {
+  let ytdlpVersion = 'unknown';
+  try {
+    ytdlpVersion = execFileSync(YTDLP, ['--version'], { encoding: 'utf8' }).trim();
+  } catch {}
   res.json({
     ok: true,
     service: 'ytpull-api',
     by: 'Sahil Pathak',
     supports: ['youtube', 'instagram', 'snapchat'],
     ytdlp: YTDLP,
+    ytdlpVersion,
     ffmpeg: HAS_FFMPEG,
     cookiesLoaded: getCookieArgs().length > 0,
     uptime: process.uptime(),
