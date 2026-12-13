@@ -11,8 +11,6 @@ import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { pipeline } from 'node:stream/promises';
-import { Readable } from 'node:stream';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = process.env.PORT || 8787;
@@ -21,6 +19,8 @@ const DIST = path.join(__dirname, 'dist');
 function resolveYtdlp() {
   if (fs.existsSync('/usr/local/bin/yt-dlp')) return '/usr/local/bin/yt-dlp';
   if (process.env.YTDLP_PATH) return process.env.YTDLP_PATH;
+  const local = path.join(__dirname, 'bin', process.platform === 'win32' ? 'yt-dlp.exe' : 'yt-dlp');
+  if (fs.existsSync(local)) return local;
   return 'yt-dlp';
 }
 const YTDLP = resolveYtdlp();
@@ -37,12 +37,18 @@ const HAS_FFMPEG = (() => {
 const CACHE_DIR = process.env.CACHE_DIR || path.join(os.tmpdir(), 'ytpull-cache');
 
 function getCookieArgs() {
-  if (process.env.COOKIES_FILE && fs.existsSync(process.env.COOKIES_FILE)) {
-    const writableCookies = path.join(os.tmpdir(), 'cookies.txt');
-    if (!fs.existsSync(writableCookies)) {
-      fs.copyFileSync(process.env.COOKIES_FILE, writableCookies);
+  const candidates = [
+    process.env.COOKIES_FILE,
+    '/etc/secrets/cookies.txt',
+    path.join(__dirname, 'cookies.txt'),
+  ].filter(Boolean);
+
+  for (const src of candidates) {
+    if (fs.existsSync(src)) {
+      const writableCookies = path.join(os.tmpdir(), 'cookies.txt');
+      fs.copyFileSync(src, writableCookies);
+      return ['--cookies', writableCookies];
     }
-    return ['--cookies', writableCookies];
   }
   return [];
 }
@@ -120,7 +126,7 @@ function detectMedia(raw) {
   return null;
 }
 
-function spawnYtdlp(args, { timeoutMs = 12000 } = {}) {
+function spawnYtdlp(args, { timeoutMs = 20000 } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(YTDLP, args, { stdio: ['ignore', 'pipe', 'pipe'] });
     let out = '';
@@ -141,12 +147,11 @@ function spawnYtdlp(args, { timeoutMs = 12000 } = {}) {
   });
 }
 
-async function runYtdlp(args, { platform = 'youtube', timeoutMs = 12000 } = {}) {
+async function runYtdlp(args, { platform = 'youtube', timeoutMs = 20000 } = {}) {
   if (platform !== 'youtube') {
     return await spawnYtdlp(
       [
         '--no-check-certificates',
-        '--socket-timeout', '8',
         '--user-agent',
         'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
         ...args,
@@ -156,12 +161,12 @@ async function runYtdlp(args, { platform = 'youtube', timeoutMs = 12000 } = {}) 
   }
 
   const cookies = getCookieArgs();
-  const base = ['--no-check-certificates', '--socket-timeout', '8', '--js-runtimes', 'node'];
   const attempts = [
-    [...base, '--extractor-args', 'youtube:player_client=android_vr', ...args],
+    ...(cookies.length > 0 ? [['--no-check-certificates', ...cookies, ...args]] : []),
+    ['--no-check-certificates', ...args],
     ...(cookies.length > 0
-      ? [[...base, '--extractor-args', 'youtube:player_client=tv_embedded,mweb', ...cookies, ...args]]
-      : [[...base, '--extractor-args', 'youtube:player_client=web_safari', ...args]]),
+      ? [['--no-check-certificates', '--extractor-args', 'youtube:player_client=tv_embedded', ...cookies, ...args]]
+      : [['--no-check-certificates', '--extractor-args', 'youtube:player_client=tv_embedded', ...args]]),
   ];
 
   let lastErr;
@@ -199,51 +204,6 @@ async function fetchYoutubeOembed(media) {
   };
 }
 
-/* Fallback via Cobalt public instances when Render datacenter IP is blocked by YouTube */
-const COBALT_NODES = [
-  'https://cobalt-api.kwiatekmiki.com/',
-  'https://cobalt.api.timelessnesses.me/',
-  'https://api.cobalt.best/',
-];
-
-async function fetchViaCobalt(media, { type, height, bitrate }, targetPath) {
-  const body = {
-    url: media.url,
-    downloadMode: type === 'audio' ? 'audio' : 'auto',
-    audioFormat: 'mp3',
-    audioBitrate: String(bitrate || 128),
-    videoQuality: String(height || 720),
-    filenameStyle: 'basic',
-  };
-
-  for (const nodeUrl of COBALT_NODES) {
-    try {
-      const res = await fetch(nodeUrl, {
-        method: 'POST',
-        headers: {
-          Accept: 'application/json',
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify(body),
-        signal: AbortSignal.timeout(12000),
-      });
-      if (!res.ok) continue;
-      const data = await res.json();
-      if (data && data.url) {
-        const fileRes = await fetch(data.url, { signal: AbortSignal.timeout(60000) });
-        if (!fileRes.ok || !fileRes.body) continue;
-        await pipeline(Readable.fromWeb(fileRes.body), fs.createWriteStream(targetPath));
-        if (fs.existsSync(targetPath) && fs.statSync(targetPath).size > 0) {
-          return targetPath;
-        }
-      }
-    } catch {
-      /* try next cobalt node */
-    }
-  }
-  throw new Error('Could not fetch media stream from YouTube.');
-}
-
 const inflight = new Map();
 
 function buildJob({ type, height, bitrate, platform }) {
@@ -255,7 +215,7 @@ function buildJob({ type, height, bitrate, platform }) {
     return {
       ext: 'mp3',
       args: [
-        '-f', 'ba[ext=m4a]/ba/b[height<=360]/b',
+        '-f', 'ba/b[height<=360]/b',
         '-x',
         '--audio-format', 'mp3',
         '--audio-quality', `${abr}k`,
@@ -270,20 +230,14 @@ function buildJob({ type, height, bitrate, platform }) {
     }
     return {
       ext: 'mp4',
-      args: ['-f', 'b[ext=mp4]/bv*+ba/b', '--merge-output-format', 'mp4'],
+      args: ['-f', 'bv*+ba/b[ext=mp4]/b', '--merge-output-format', 'mp4'],
     };
   }
 
   let h = Math.min(Math.max(parseInt(height, 10) || 720, 144), 2160);
-  if (!HAS_FFMPEG || h <= 720) {
-    return {
-      ext: 'mp4',
-      args: [
-        '-f',
-        `b[height<=${h}][ext=mp4]/bv*[height<=${h}][ext=mp4]+ba[ext=m4a]/b[height<=${h}]/b`,
-        '--merge-output-format', 'mp4',
-      ],
-    };
+  if (!HAS_FFMPEG) {
+    h = Math.min(h, 720);
+    return { ext: 'mp4', args: ['-f', `b[height<=${h}][ext=mp4]/b[height<=${h}]/b`] };
   }
 
   return {
@@ -296,7 +250,7 @@ function buildJob({ type, height, bitrate, platform }) {
   };
 }
 
-async function prepareFile(media, job, key, rawOpts) {
+async function prepareFile(media, job, key) {
   const target = path.join(CACHE_DIR, `${key}.${job.ext}`);
 
   if (fs.existsSync(target) && fs.statSync(target).size > 0) return target;
@@ -308,7 +262,6 @@ async function prepareFile(media, job, key, rawOpts) {
   const attempt = (extraArgs) =>
     new Promise((resolve, reject) => {
       const args = [
-        '--js-runtimes', 'node',
         ...extraArgs,
         ...job.args,
         '--no-playlist',
@@ -317,8 +270,8 @@ async function prepareFile(media, job, key, rawOpts) {
         '--no-part',
         '--concurrent-fragments', '4',
         '--buffer-size', '16K',
-        '--retries', '2',
-        '--fragment-retries', '2',
+        '--retries', '3',
+        '--fragment-retries', '3',
         '--socket-timeout', '15',
         '-o', template,
         media.url,
@@ -354,10 +307,11 @@ async function prepareFile(media, job, key, rawOpts) {
     }
 
     const plans = [
-      ['--extractor-args', 'youtube:player_client=android_vr'],
+      ...(cookies.length > 0 ? [[...cookies]] : []),
+      [],
       ...(cookies.length > 0
-        ? [['--extractor-args', 'youtube:player_client=tv_embedded,mweb', ...cookies]]
-        : [['--extractor-args', 'youtube:player_client=web_safari']]),
+        ? [['--extractor-args', 'youtube:player_client=tv_embedded', ...cookies]]
+        : [['--extractor-args', 'youtube:player_client=tv_embedded']]),
     ];
 
     let lastErr;
@@ -368,11 +322,7 @@ async function prepareFile(media, job, key, rawOpts) {
         lastErr = e;
       }
     }
-
-    // If yt-dlp is blocked on Render IP, fall back to Cobalt stream nodes
-    return await fetchViaCobalt(media, rawOpts, target).catch(() => {
-      throw lastErr;
-    });
+    throw lastErr;
   })()
     .catch(err => {
       for (const f of fs.readdirSync(CACHE_DIR)) {
@@ -560,13 +510,10 @@ app.get('/api/download', async (req, res) => {
   }
 
   const type = req.query.type === 'audio' ? 'audio' : 'video';
-  const rawOpts = {
+  const job = buildJob({
     type,
     height: req.query.height,
     bitrate: req.query.bitrate,
-  };
-  const job = buildJob({
-    ...rawOpts,
     platform: media.platform,
   });
 
@@ -580,7 +527,7 @@ app.get('/api/download', async (req, res) => {
   const title = req.query.title || cachedTitle || `ytpull-${media.id}`;
 
   try {
-    const file = await prepareFile(media, job, key, rawOpts);
+    const file = await prepareFile(media, job, key);
     sendFileWithRange(req, res, file, safeName(title, job.ext));
   } catch (e) {
     console.error('[download error]', e.message);
