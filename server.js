@@ -17,9 +17,8 @@ const PORT = process.env.PORT || 8787;
 const DIST = path.join(__dirname, 'dist');
 
 function resolveYtdlp() {
+  if (fs.existsSync('/usr/local/bin/yt-dlp')) return '/usr/local/bin/yt-dlp';
   if (process.env.YTDLP_PATH) return process.env.YTDLP_PATH;
-  const local = path.join(__dirname, 'bin', process.platform === 'win32' ? 'yt-dlp.exe' : 'yt-dlp');
-  if (fs.existsSync(local)) return local;
   return 'yt-dlp';
 }
 const YTDLP = resolveYtdlp();
@@ -385,6 +384,7 @@ app.get('/api/health', (_req, res) => {
     service: 'ytpull-api',
     by: 'Sahil Pathak',
     supports: ['youtube', 'instagram', 'snapchat'],
+    ytdlp: YTDLP,
     ffmpeg: HAS_FFMPEG,
     cookiesLoaded: getCookieArgs().length > 0,
     uptime: process.uptime(),
