@@ -1,5 +1,6 @@
 /**
  * YTPull API — All-in-One Media Downloader (YouTube, Instagram, Snapchat)
+ * -----------------------------------------------------------------------
  * Created by Sahil Pathak
  */
 
@@ -18,30 +19,9 @@ const DIST = path.join(__dirname, 'dist');
 
 function resolveYtdlp() {
   if (process.env.YTDLP_PATH) return process.env.YTDLP_PATH;
-  const tmpBin = path.join(os.tmpdir(), process.platform === 'win32' ? 'yt-dlp.exe' : 'yt-dlp');
   const local = path.join(__dirname, 'bin', process.platform === 'win32' ? 'yt-dlp.exe' : 'yt-dlp');
-  const source = fs.existsSync(local) ? local : '/usr/local/bin/yt-dlp';
-
-  if (fs.existsSync(source) && process.platform !== 'win32') {
-    try {
-      if (!fs.existsSync(tmpBin)) {
-        fs.copyFileSync(source, tmpBin);
-        fs.chmodSync(tmpBin, 0o755);
-      }
-      execFileSync(tmpBin, ['-U'], { stdio: 'ignore', timeout: 25000 });
-      return tmpBin;
-    } catch {
-      /* fallback below */
-    }
-  }
-
-  const bin = fs.existsSync(local) ? local : 'yt-dlp';
-  try {
-    execFileSync(bin, ['-U'], { stdio: 'ignore', timeout: 25000 });
-  } catch {
-    /* ignore if read-only */
-  }
-  return bin;
+  if (fs.existsSync(local)) return local;
+  return 'yt-dlp';
 }
 const YTDLP = resolveYtdlp();
 
@@ -75,6 +55,10 @@ fs.mkdirSync(CACHE_DIR, { recursive: true });
 const app = express();
 app.use(cors({ origin: ALLOWED_ORIGIN }));
 app.use(express.json({ limit: '16kb' }));
+
+/* ------------------------------------------------------------------ */
+/* helpers                                                            */
+/* ------------------------------------------------------------------ */
 
 const YT_HOSTS = ['youtube.com', 'www.youtube.com', 'm.youtube.com', 'music.youtube.com', 'youtu.be'];
 const IG_HOSTS = ['instagram.com', 'www.instagram.com', 'm.instagram.com', 'instagr.am'];
@@ -140,7 +124,7 @@ function detectMedia(raw) {
   return null;
 }
 
-function spawnYtdlp(args, { timeoutMs = 45000 } = {}) {
+function spawnYtdlp(args, { timeoutMs = 55000 } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(YTDLP, args, { stdio: ['ignore', 'pipe', 'pipe'] });
     let out = '';
@@ -161,7 +145,7 @@ function spawnYtdlp(args, { timeoutMs = 45000 } = {}) {
   });
 }
 
-async function runYtdlp(args, { platform = 'youtube', timeoutMs = 45000 } = {}) {
+async function runYtdlp(args, { platform = 'youtube', timeoutMs = 55000 } = {}) {
   if (platform !== 'youtube') {
     return await spawnYtdlp(
       [
@@ -386,6 +370,10 @@ function safeName(title, ext) {
   return `${base}.${ext}`;
 }
 
+/* ------------------------------------------------------------------ */
+/* routes                                                             */
+/* ------------------------------------------------------------------ */
+
 app.get('/api/health', (_req, res) => {
   res.json({
     ok: true,
@@ -442,7 +430,7 @@ app.get('/api/search', async (req, res) => {
 });
 
 app.get('/api/info', async (req, res) => {
-  const media = detectMedia(req.query.url || req.query.videoId);
+  const media = detectMedia(req.query.url);
   if (!media) {
     return res.status(400).json({
       error: 'Paste a valid YouTube, Instagram, or Snapchat link — or type a song name to search.',
@@ -496,7 +484,7 @@ app.get('/api/info', async (req, res) => {
 });
 
 app.get('/api/download', async (req, res) => {
-  const media = detectMedia(req.query.url || req.query.videoId);
+  const media = detectMedia(req.query.url);
   if (!media) {
     return res.status(400).json({ error: 'Invalid YouTube, Instagram, or Snapchat link.' });
   }
@@ -551,19 +539,25 @@ function formatDuration(sec) {
     : `${m}:${String(r).padStart(2, '0')}`;
 }
 
+/* ------------------------------------------------------------------ */
+/* cache cleaner                                                      */
+/* ------------------------------------------------------------------ */
+
 function sweepCache() {
   const now = Date.now();
   for (const name of fs.readdirSync(CACHE_DIR)) {
     const p = path.join(CACHE_DIR, name);
     try {
       if (now - fs.statSync(p).mtimeMs > CACHE_TTL_MS) fs.rmSync(p, { force: true });
-    } catch {
-      /* ignore */
-    }
+    } catch { /* ignore */ }
   }
 }
 sweepCache();
 setInterval(sweepCache, 1000 * 60 * 30).unref();
+
+/* ------------------------------------------------------------------ */
+/* the website itself — same server, same port, one URL               */
+/* ------------------------------------------------------------------ */
 
 if (fs.existsSync(DIST)) {
   app.use(express.static(DIST, { maxAge: '1h', index: false }));
