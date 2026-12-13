@@ -11,6 +11,7 @@ type Props = {
 }
 
 const CHIPS = [
+  { icon: Search, label: 'Search any song' },
   { icon: Film, label: 'MP4 up to 4K' },
   { icon: Music2, label: 'MP3 audio' },
   { icon: Zap, label: 'No ads, no signup' },
@@ -38,19 +39,19 @@ export function Hero({ url, onUrlChange, onSubmit, loading, error }: Props) {
           className="mb-5 inline-flex items-center gap-2 rounded-full border border-primary-main/25 bg-primary-main/[0.08] px-3.5 py-1.5 text-[0.72rem] font-bold uppercase tracking-[0.14em] text-primary-mist"
         >
           <span className="h-1.5 w-1.5 rounded-full bg-primary-main pulse-ring" />
-          Free YouTube Downloader
+          Free YouTube Search &amp; Downloader
         </motion.div>
 
         <motion.h1
           initial={{ opacity: 0, y: 16 }}
           animate={{ opacity: 1, y: 0 }}
           transition={{ duration: 0.6, delay: 0.05 }}
-          className="fs-hero mx-auto max-w-[16ch] font-title font-bold text-text-white"
+          className="fs-hero mx-auto max-w-[18ch] font-title font-bold text-text-white"
         >
-          Paste a link.
+          Search a song.
           <br />
           <span className="bg-gradient-to-r from-primary-main via-primary-light to-accent-main bg-clip-text text-transparent">
-            Get the video.
+            Or paste a link.
           </span>
         </motion.h1>
 
@@ -60,8 +61,8 @@ export function Hero({ url, onUrlChange, onSubmit, loading, error }: Props) {
           transition={{ duration: 0.6, delay: 0.12 }}
           className="fs-body mx-auto mt-4 max-w-[54ch] text-text-2"
         >
-          Drop any YouTube URL and YTPull pulls the real file straight from the source —
-          full quality, full speed, nothing to install.
+          Type any song name to search YouTube or paste a video link — YTPull finds and
+          downloads MP3 audio &amp; HD video in full speed.
         </motion.p>
 
         {/* input card */}
@@ -92,12 +93,12 @@ export function Hero({ url, onUrlChange, onSubmit, loading, error }: Props) {
                   onChange={e => onUrlChange(e.target.value)}
                   onFocus={() => setFocused(true)}
                   onBlur={() => setFocused(false)}
-                  inputMode="url"
+                  inputMode="search"
                   autoComplete="off"
                   spellCheck={false}
-                  placeholder="https://youtube.com/watch?v=..."
-                  aria-label="YouTube video link"
-                  className="mono w-full min-w-0 bg-transparent py-3 text-[0.92rem] text-text-white outline-none placeholder:text-text-dark/70"
+                  placeholder="Search song name or paste YouTube link..."
+                  aria-label="Search song name or paste YouTube link"
+                  className="w-full min-w-0 bg-transparent py-3 text-[0.92rem] text-text-white outline-none placeholder:text-text-dark/70"
                 />
                 {url && (
                   <button
@@ -127,7 +128,7 @@ export function Hero({ url, onUrlChange, onSubmit, loading, error }: Props) {
                   ) : (
                     <Search size={17} strokeWidth={2.4} />
                   )}
-                  {loading ? 'Fetching' : 'Fetch video'}
+                  {loading ? 'Searching' : 'Search / Fetch'}
                 </button>
               </div>
             </div>
