@@ -1,5 +1,5 @@
 /**
- * YTPull API — fast YouTube download backend
+ * YTPull API — fast YouTube search & download backend
  * ------------------------------------------------------------
  * Created by Sahil Pathak
  * GitHub: https://github.com/sahilpathak
@@ -62,7 +62,8 @@ app.use(express.json({ limit: '16kb' }));
 /* ------------------------------------------------------------------ */
 
 const YT_HOSTS = ['youtube.com', 'www.youtube.com', 'm.youtube.com', 'music.youtube.com', 'youtu.be'];
-const infoCache = new Map(); // in-memory metadata cache for instant repeat fetches
+const infoCache = new Map();
+const searchCache = new Map();
 
 function parseVideoId(raw) {
   if (!raw || typeof raw !== 'string') return null;
@@ -112,7 +113,7 @@ function spawnYtdlp(args, { timeoutMs = 35000 } = {}) {
   });
 }
 
-/* fast metadata fetch: try android_vr first (1-2s), fallback to cookies */
+/* fast metadata/search fetch: try android_vr first, fallback to cookies */
 async function runYtdlp(args, opts = {}) {
   const cookies = getCookieArgs();
   const attempts = [
@@ -313,6 +314,51 @@ app.get('/api/health', (_req, res) => {
   });
 });
 
+app.get('/api/search', async (req, res) => {
+  const q = String(req.query.q || '').trim();
+  if (!q) {
+    return res.status(400).json({ error: 'Search query is required.' });
+  }
+
+  const key = q.toLowerCase();
+  const cached = searchCache.get(key);
+  if (cached && Date.now() - cached.ts < 1000 * 60 * 30) {
+    return res.json(cached.data);
+  }
+
+  try {
+    const raw = await runYtdlp([
+      '--flat-playlist',
+      '--no-warnings',
+      '-J',
+      `ytsearch8:${q}`,
+    ]);
+    const d = JSON.parse(raw);
+
+    const results = (d.entries || [])
+      .filter(e => e && e.id)
+      .map(e => ({
+        id: e.id,
+        url: `https://www.youtube.com/watch?v=${e.id}`,
+        title: e.title || 'Untitled',
+        author: e.uploader || e.channel || '',
+        duration: e.duration || 0,
+        durationLabel: formatDuration(e.duration || 0),
+        views: e.view_count || 0,
+        thumbnail:
+          (Array.isArray(e.thumbnails) && e.thumbnails.length > 0
+            ? e.thumbnails[e.thumbnails.length - 1].url
+            : e.thumbnail) || `https://i.ytimg.com/vi/${e.id}/hqdefault.jpg`,
+      }));
+
+    const payload = { query: q, results };
+    searchCache.set(key, { ts: Date.now(), data: payload });
+    res.json(payload);
+  } catch (e) {
+    res.status(502).json({ error: cleanError(e.message) });
+  }
+});
+
 app.get('/api/info', async (req, res) => {
   const url = normalisedUrl(req.query.url);
   if (!url) {
@@ -376,7 +422,6 @@ app.get('/api/download', async (req, res) => {
     .digest('hex')
     .slice(0, 20);
 
-  // Use cached title from /api/info or query param — zero extra yt-dlp spawn!
   const cachedTitle = infoCache.get(id)?.data?.title;
   const title = req.query.title || cachedTitle || `ytpull-${id}`;
 
