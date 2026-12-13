@@ -113,17 +113,17 @@ function spawnYtdlp(args, { timeoutMs = 35000 } = {}) {
   });
 }
 
-/* fast metadata/search fetch: try android_vr first, fallback to cookies */
+/* fetch full formats (1080p/720p): prefer cookie-authenticated client first */
 async function runYtdlp(args, opts = {}) {
   const cookies = getCookieArgs();
   const attempts = [
-    ['--force-ipv4', '--no-check-certificates', '--extractor-args', 'youtube:player_client=android_vr', ...args],
     ...(cookies.length > 0
       ? [
           ['--force-ipv4', '--no-check-certificates', '--extractor-args', 'youtube:player_client=tv_embedded,mweb', ...cookies, ...args],
           ['--force-ipv4', '--no-check-certificates', '--extractor-args', 'youtube:player_client=web,mweb', ...cookies, ...args],
         ]
       : []),
+    ['--force-ipv4', '--no-check-certificates', '--extractor-args', 'youtube:player_client=android_vr', ...args],
   ];
 
   let lastErr;
@@ -393,7 +393,7 @@ app.get('/api/info', async (req, res) => {
       thumbnail:
         d.thumbnail ||
         `https://i.ytimg.com/vi/${d.id}/maxresdefault.jpg`,
-      heights: heights.size > 0 ? [...heights].sort((a, b) => b - a) : [720, 480, 360],
+      heights: heights.size > 0 ? [...heights].sort((a, b) => b - a) : [1080, 720, 480, 360],
       isLive: !!d.is_live,
     };
 
@@ -469,10 +469,24 @@ setInterval(sweepCache, 1000 * 60 * 30).unref();
 /* the website itself — same server, same port, one URL               */
 /* ------------------------------------------------------------------ */
 
+const OWNER_BANNER = `
+<div style="text-align:center;padding:22px 16px 10px;background:#08080b;font-family:system-ui,-apple-system,sans-serif;border-bottom:1px solid rgba(255,255,255,0.06);">
+  <div style="font-size:11px;letter-spacing:3.5px;text-transform:uppercase;color:#a1a1aa;margin-bottom:4px;">
+    CREATED &amp; DEVELOPED BY
+  </div>
+  <h1 style="margin:0;font-size:clamp(30px,6.5vw,52px);font-weight:900;letter-spacing:2px;background:linear-gradient(90deg,#ff3d57,#ff8fa3,#ffffff);-webkit-background-clip:text;-webkit-text-fill-color:transparent;">
+    SAHIL PATHAK
+  </h1>
+</div>
+`;
+
 if (fs.existsSync(DIST)) {
   app.use(express.static(DIST, { maxAge: '1h', index: false }));
   app.get(/^\/(?!api\/).*/, (_req, res) => {
-    res.sendFile(path.join(DIST, 'index.html'));
+    const indexPath = path.join(DIST, 'index.html');
+    let html = fs.readFileSync(indexPath, 'utf8');
+    html = html.replace('<div id="root"></div>', `${OWNER_BANNER}<div id="root"></div>`);
+    res.type('html').send(html);
   });
 } else {
   app.get('/', (_req, res) => {
