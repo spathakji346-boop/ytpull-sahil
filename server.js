@@ -24,10 +24,11 @@ function resolveYtdlp() {
   return 'yt-dlp';
 }
 const YTDLP = resolveYtdlp();
+const FFMPEG = process.env.FFMPEG_PATH || 'ffmpeg';
 
 const HAS_FFMPEG = (() => {
   try {
-    execFileSync(process.env.FFMPEG_PATH || 'ffmpeg', ['-version'], { stdio: 'ignore' });
+    execFileSync(FFMPEG, ['-version'], { stdio: 'ignore' });
     return true;
   } catch {
     return false;
@@ -35,6 +36,43 @@ const HAS_FFMPEG = (() => {
 })();
 
 const CACHE_DIR = process.env.CACHE_DIR || path.join(os.tmpdir(), 'ytpull-cache');
+const CACHE_TTL_MS = 1000 * 60 * 60 * 2;
+const ALLOWED_ORIGIN = process.env.ALLOWED_ORIGIN || '*';
+
+fs.mkdirSync(CACHE_DIR, { recursive: true });
+
+const app = express();
+app.use(cors({ origin: ALLOWED_ORIGIN }));
+app.use(express.json({ limit: '16kb' }));
+
+const YT_HOSTS = ['youtube.com', 'www.youtube.com', 'm.youtube.com', 'music.youtube.com', 'youtu.be'];
+const IG_HOSTS = ['instagram.com', 'www.instagram.com', 'm.instagram.com', 'instagr.am'];
+const SC_HOSTS = ['snapchat.com', 'www.snapchat.com', 'story.snapchat.com', 't.snapchat.com'];
+
+const COBALT_INSTANCES = [
+  'https://api.cobalt.tools',
+  'https://cobalt-api.kwiatekmiki.com',
+  'https://cobalt.api.timelessnesses.me',
+  'https://co.wuk.sh',
+];
+
+const PIPED_INSTANCES = [
+  'https://pipedapi.kavin.rocks',
+  'https://pipedapi.tokhmi.xyz',
+  'https://pipedapi.moomoo.me',
+  'https://api.piped.projectsegfau.lt',
+];
+
+const INVIDIOUS_INSTANCES = [
+  'https://inv.nadeko.net',
+  'https://invidious.nerdvpn.de',
+  'https://yewtu.be',
+  'https://iv.ggtyler.dev',
+];
+
+const infoCache = new Map();
+const searchCache = new Map();
+const inflight = new Map();
 
 function getCookieArgs() {
   const candidates = [
@@ -63,22 +101,6 @@ function getYoutubeBaseArgs() {
     ...cookies,
   ];
 }
-
-const CACHE_TTL_MS = 1000 * 60 * 60 * 2;
-const ALLOWED_ORIGIN = process.env.ALLOWED_ORIGIN || '*';
-
-fs.mkdirSync(CACHE_DIR, { recursive: true });
-
-const app = express();
-app.use(cors({ origin: ALLOWED_ORIGIN }));
-app.use(express.json({ limit: '16kb' }));
-
-const YT_HOSTS = ['youtube.com', 'www.youtube.com', 'm.youtube.com', 'music.youtube.com', 'youtu.be'];
-const IG_HOSTS = ['instagram.com', 'www.instagram.com', 'm.instagram.com', 'instagr.am'];
-const SC_HOSTS = ['snapchat.com', 'www.snapchat.com', 'story.snapchat.com', 't.snapchat.com'];
-
-const infoCache = new Map();
-const searchCache = new Map();
 
 function detectMedia(raw) {
   if (!raw || typeof raw !== 'string') return null;
@@ -137,14 +159,14 @@ function detectMedia(raw) {
   return null;
 }
 
-function spawnYtdlp(args, { timeoutMs = 20000 } = {}) {
+function spawnProcess(bin, args, { timeoutMs = 45000 } = {}) {
   return new Promise((resolve, reject) => {
-    const child = spawn(YTDLP, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(bin, args, { stdio: ['ignore', 'pipe', 'pipe'] });
     let out = '';
     let err = '';
     const timer = setTimeout(() => {
       child.kill('SIGKILL');
-      reject(new Error('Timed out while fetching media. Please try again.'));
+      reject(new Error('Process timed out.'));
     }, timeoutMs);
 
     child.stdout.on('data', d => { out += d.toString(); });
@@ -152,15 +174,16 @@ function spawnYtdlp(args, { timeoutMs = 20000 } = {}) {
     child.on('error', e => { clearTimeout(timer); reject(e); });
     child.on('close', code => {
       clearTimeout(timer);
-      if (code === 0) return resolve(out);
-      reject(new Error(err.trim().split('\n').slice(-4).join(' ') || `yt-dlp exited with ${code}`));
+      if (code === 0) return resolve({ out, err });
+      reject(new Error(err.trim().split('\n').slice(-4).join(' ') || `${bin} exited with ${code}`));
     });
   });
 }
 
 async function runYtdlp(args, { platform = 'youtube', timeoutMs = 20000 } = {}) {
   if (platform !== 'youtube') {
-    return await spawnYtdlp(
+    const { out } = await spawnProcess(
+      YTDLP,
       [
         '--no-check-certificates',
         '--force-ipv4',
@@ -170,9 +193,10 @@ async function runYtdlp(args, { platform = 'youtube', timeoutMs = 20000 } = {}) 
       ],
       { timeoutMs }
     );
+    return out;
   }
-
-  return await spawnYtdlp([...getYoutubeBaseArgs(), ...args], { timeoutMs });
+  const { out } = await spawnProcess(YTDLP, [...getYoutubeBaseArgs(), ...args], { timeoutMs });
+  return out;
 }
 
 async function fetchYoutubeOembed(media) {
@@ -200,7 +224,217 @@ async function fetchYoutubeOembed(media) {
   };
 }
 
-const inflight = new Map();
+async function downloadStreamToFile(streamUrl, destPath) {
+  const res = await fetch(streamUrl, {
+    headers: {
+      'User-Agent':
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+    },
+    signal: AbortSignal.timeout(45000),
+  });
+  if (!res.ok || !res.body) {
+    throw new Error(`Stream HTTP ${res.status}`);
+  }
+  const fileStream = fs.createWriteStream(destPath);
+  const reader = res.body.getReader();
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!fileStream.write(Buffer.from(value))) {
+        await new Promise(r => fileStream.once('drain', r));
+      }
+    }
+  } finally {
+    fileStream.end();
+    await new Promise(r => fileStream.once('finish', r));
+  }
+  if (!fs.existsSync(destPath) || fs.statSync(destPath).size < 1024) {
+    throw new Error('Downloaded stream was empty.');
+  }
+}
+
+async function tryCobaltDownload(media, { type, height, bitrate }, target) {
+  const payload =
+    type === 'audio'
+      ? {
+          url: media.url,
+          downloadMode: 'audio',
+          audioFormat: 'mp3',
+          audioBitrate: String(bitrate || 128),
+        }
+      : {
+          url: media.url,
+          downloadMode: 'auto',
+          videoQuality: String(height || 720),
+          filenameStyle: 'basic',
+        };
+
+  for (const base of COBALT_INSTANCES) {
+    try {
+      const res = await fetch(`${base}/`, {
+        method: 'POST',
+        headers: {
+          Accept: 'application/json',
+          'Content-Type': 'application/json',
+          'User-Agent': 'YTPull/1.0',
+        },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(10000),
+      });
+      if (!res.ok) continue;
+      const data = await res.json();
+      if ((data.status === 'tunnel' || data.status === 'redirect') && data.url) {
+        await downloadStreamToFile(data.url, target);
+        return target;
+      }
+    } catch {
+      /* try next instance */
+    }
+  }
+  throw new Error('Cobalt instances unavailable.');
+}
+
+async function tryPipedOrInvidiousDownload(media, { type, height, bitrate }, target, key) {
+  let videoStreams = [];
+  let audioStreams = [];
+
+  // 1. Try Piped API
+  for (const base of PIPED_INSTANCES) {
+    try {
+      const res = await fetch(`${base}/streams/${media.id}`, {
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!res.ok) continue;
+      const data = await res.json();
+      if (Array.isArray(data.audioStreams) && data.audioStreams.length > 0) {
+        audioStreams = data.audioStreams.map(s => ({
+          url: s.url,
+          bitrate: s.bitrate || 0,
+          mimeType: s.mimeType || '',
+        }));
+        videoStreams = (data.videoStreams || []).map(s => ({
+          url: s.url,
+          height: parseInt(String(s.quality || '').replace(/\D/g, ''), 10) || 0,
+          videoOnly: !!s.videoOnly,
+          mimeType: s.mimeType || '',
+        }));
+        break;
+      }
+    } catch {
+      /* try next */
+    }
+  }
+
+  // 2. Fallback to Invidious API
+  if (audioStreams.length === 0) {
+    for (const base of INVIDIOUS_INSTANCES) {
+      try {
+        const res = await fetch(`${base}/api/v1/videos/${media.id}`, {
+          signal: AbortSignal.timeout(8000),
+        });
+        if (!res.ok) continue;
+        const data = await res.json();
+        const adaptive = data.adaptiveFormats || [];
+        const formats = data.formatStreams || [];
+        audioStreams = adaptive
+          .filter(f => String(f.type || '').startsWith('audio/'))
+          .map(f => ({
+            url: f.url,
+            bitrate: parseInt(f.bitrate, 10) || 0,
+            mimeType: f.type || '',
+          }));
+        videoStreams = [
+          ...formats.map(f => ({
+            url: f.url,
+            height: parseInt(String(f.resolution || '').replace(/\D/g, ''), 10) || 0,
+            videoOnly: false,
+            mimeType: f.type || '',
+          })),
+          ...adaptive
+            .filter(f => String(f.type || '').startsWith('video/'))
+            .map(f => ({
+              url: f.url,
+              height: parseInt(String(f.resolution || '').replace(/\D/g, ''), 10) || 0,
+              videoOnly: true,
+              mimeType: f.type || '',
+            })),
+        ];
+        if (audioStreams.length > 0 || videoStreams.length > 0) break;
+      } catch {
+        /* try next */
+      }
+    }
+  }
+
+  if (audioStreams.length === 0 && videoStreams.length === 0) {
+    throw new Error('Could not fetch streams from fallback nodes.');
+  }
+
+  const bestAudio = [...audioStreams].sort((a, b) => b.bitrate - a.bitrate)[0];
+
+  if (type === 'audio') {
+    if (!bestAudio?.url) throw new Error('No audio stream found.');
+    const rawAudio = path.join(CACHE_DIR, `${key}_raw_audio`);
+    await downloadStreamToFile(bestAudio.url, rawAudio);
+    if (!HAS_FFMPEG) {
+      fs.renameSync(rawAudio, target);
+      return target;
+    }
+    const abr = Math.min(Math.max(parseInt(bitrate, 10) || 128, 64), 320);
+    await spawnProcess(FFMPEG, [
+      '-y',
+      '-i', rawAudio,
+      '-vn',
+      '-ab', `${abr}k`,
+      '-threads', '2',
+      target,
+    ]);
+    fs.rmSync(rawAudio, { force: true });
+    return target;
+  }
+
+  const maxH = Math.min(Math.max(parseInt(height, 10) || 720, 144), 2160);
+  const muxed = videoStreams
+    .filter(v => !v.videoOnly && v.height > 0 && v.height <= maxH)
+    .sort((a, b) => b.height - a.height)[0];
+
+  if (muxed && (!HAS_FFMPEG || muxed.height >= Math.min(maxH, 720))) {
+    await downloadStreamToFile(muxed.url, target);
+    return target;
+  }
+
+  const bestVideo = videoStreams
+    .filter(v => v.height > 0 && v.height <= maxH)
+    .sort((a, b) => b.height - a.height)[0] || videoStreams[0];
+
+  if (!bestVideo?.url) throw new Error('No video stream found.');
+
+  if (!bestVideo.videoOnly || !HAS_FFMPEG || !bestAudio?.url) {
+    await downloadStreamToFile(bestVideo.url, target);
+    return target;
+  }
+
+  const rawVid = path.join(CACHE_DIR, `${key}_raw_vid`);
+  const rawAud = path.join(CACHE_DIR, `${key}_raw_aud`);
+  await Promise.all([
+    downloadStreamToFile(bestVideo.url, rawVid),
+    downloadStreamToFile(bestAudio.url, rawAud),
+  ]);
+
+  await spawnProcess(FFMPEG, [
+    '-y',
+    '-i', rawVid,
+    '-i', rawAud,
+    '-c:v', 'copy',
+    '-c:a', 'aac',
+    '-shortest',
+    target,
+  ]);
+  fs.rmSync(rawVid, { force: true });
+  fs.rmSync(rawAud, { force: true });
+  return target;
+}
 
 function buildJob({ type, height, bitrate, platform }) {
   if (type === 'audio') {
@@ -246,14 +480,8 @@ function buildJob({ type, height, bitrate, platform }) {
   };
 }
 
-async function prepareFile(media, job, key) {
-  const target = path.join(CACHE_DIR, `${key}.${job.ext}`);
-
-  if (fs.existsSync(target) && fs.statSync(target).size > 0) return target;
-  if (inflight.has(key)) return inflight.get(key);
-
+async function runYtdlpDownload(media, job, key, target) {
   const template = path.join(CACHE_DIR, `${key}.%(ext)s`);
-
   const extraArgs =
     media.platform === 'youtube'
       ? getYoutubeBaseArgs()
@@ -264,46 +492,54 @@ async function prepareFile(media, job, key) {
           'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
         ];
 
-  const task = new Promise((resolve, reject) => {
-    const args = [
-      ...extraArgs,
-      ...job.args,
-      '--no-playlist',
-      '--no-warnings',
-      '--no-part',
-      '--concurrent-fragments', '8',
-      '--buffer-size', '32K',
-      '--retries', '2',
-      '--fragment-retries', '2',
-      '--socket-timeout', '12',
-      '-o', template,
-      media.url,
-    ];
+  const args = [
+    ...extraArgs,
+    ...job.args,
+    '--no-playlist',
+    '--no-warnings',
+    '--no-part',
+    '--concurrent-fragments', '8',
+    '--buffer-size', '32K',
+    '--retries', '2',
+    '--fragment-retries', '2',
+    '--socket-timeout', '12',
+    '-o', template,
+    media.url,
+  ];
 
-    const child = spawn(YTDLP, args, { stdio: ['ignore', 'ignore', 'pipe'] });
-    let err = '';
-    child.stderr.on('data', d => { err += d.toString(); });
+  await spawnProcess(YTDLP, args, { timeoutMs: 45000 });
+  if (!fs.existsSync(target) || fs.statSync(target).size === 0) {
+    throw new Error('yt-dlp output file missing.');
+  }
+  return target;
+}
 
-    child.on('error', e => reject(e));
-    child.on('close', code => {
-      const exists = fs.existsSync(target) && fs.statSync(target).size > 0;
-      if (code !== 0 || !exists) {
-        console.error('[yt-dlp raw stderr]', err);
-        const tail = err
-          .replace(/\x1b\[[0-9;]*m/g, '')
-          .split('\n')
-          .map(l => l.trim())
-          .filter(l => l && !l.startsWith('[') && !/% of/.test(l))
-          .slice(-4)
-          .join(' ');
-        return reject(new Error(tail || 'Download failed.'));
+async function prepareFile(media, job, key, opts) {
+  const target = path.join(CACHE_DIR, `${key}.${job.ext}`);
+
+  if (fs.existsSync(target) && fs.statSync(target).size > 0) return target;
+  if (inflight.has(key)) return inflight.get(key);
+
+  const task = (async () => {
+    if (media.platform === 'youtube') {
+      try {
+        return await tryCobaltDownload(media, opts, target);
+      } catch (e1) {
+        console.warn('[cobalt fallback]', e1.message);
       }
-      resolve(target);
-    });
-  })
+
+      try {
+        return await tryPipedOrInvidiousDownload(media, opts, target, key);
+      } catch (e2) {
+        console.warn('[piped/invidious fallback]', e2.message);
+      }
+    }
+
+    return await runYtdlpDownload(media, job, key, target);
+  })()
     .catch(err => {
       for (const f of fs.readdirSync(CACHE_DIR)) {
-        if (f.startsWith(key + '.')) fs.rmSync(path.join(CACHE_DIR, f), { force: true });
+        if (f.startsWith(key)) fs.rmSync(path.join(CACHE_DIR, f), { force: true });
       }
       throw err;
     })
@@ -362,17 +598,12 @@ function safeName(title, ext) {
 }
 
 app.get('/api/health', (_req, res) => {
-  let ytdlpVersion = 'unknown';
-  try {
-    ytdlpVersion = execFileSync(YTDLP, ['--version'], { encoding: 'utf8' }).trim();
-  } catch {}
   res.json({
     ok: true,
     service: 'ytpull-api',
     by: 'Sahil Pathak',
     supports: ['youtube', 'instagram', 'snapchat'],
     ytdlp: YTDLP,
-    ytdlpVersion,
     ffmpeg: HAS_FFMPEG,
     cookiesLoaded: getCookieArgs().length > 0,
     uptime: process.uptime(),
@@ -510,7 +741,11 @@ app.get('/api/download', async (req, res) => {
   const title = req.query.title || cachedTitle || `ytpull-${media.id}`;
 
   try {
-    const file = await prepareFile(media, job, key);
+    const file = await prepareFile(media, job, key, {
+      type,
+      height: req.query.height,
+      bitrate: req.query.bitrate,
+    });
     sendFileWithRange(req, res, file, safeName(title, job.ext));
   } catch (e) {
     console.error('[download error]', e.message);
