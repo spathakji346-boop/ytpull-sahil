@@ -119,7 +119,7 @@ function detectMedia(raw) {
   return null;
 }
 
-function spawnYtdlp(args, { timeoutMs = 25000 } = {}) {
+function spawnYtdlp(args, { timeoutMs = 15000 } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(YTDLP, args, { stdio: ['ignore', 'pipe', 'pipe'] });
     let out = '';
@@ -140,12 +140,12 @@ function spawnYtdlp(args, { timeoutMs = 25000 } = {}) {
   });
 }
 
-async function runYtdlp(args, { platform = 'youtube', timeoutMs = 25000 } = {}) {
+async function runYtdlp(args, { platform = 'youtube', timeoutMs = 15000 } = {}) {
   if (platform !== 'youtube') {
     return await spawnYtdlp(
       [
-        '--force-ipv4',
         '--no-check-certificates',
+        '--socket-timeout', '10',
         '--user-agent',
         'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
         ...args,
@@ -156,14 +156,13 @@ async function runYtdlp(args, { platform = 'youtube', timeoutMs = 25000 } = {}) 
 
   const cookies = getCookieArgs();
   const attempts = [
-    ['--force-ipv4', '--no-check-certificates', ...args],
+    ['--no-check-certificates', '--socket-timeout', '10', '--extractor-args', 'youtube:player_client=android_vr', ...args],
     ...(cookies.length > 0
       ? [
-          ['--force-ipv4', '--no-check-certificates', ...cookies, ...args],
-          ['--force-ipv4', '--no-check-certificates', '--extractor-args', 'youtube:player_client=tv_embedded,mweb', ...cookies, ...args],
+          ['--no-check-certificates', '--socket-timeout', '10', '--extractor-args', 'youtube:player_client=tv_embedded,mweb', ...cookies, ...args],
+          ['--no-check-certificates', '--socket-timeout', '10', '--extractor-args', 'youtube:player_client=web_creator,mweb', ...cookies, ...args],
         ]
-      : []),
-    ['--force-ipv4', '--no-check-certificates', '--extractor-args', 'youtube:player_client=android_vr', ...args],
+      : [['--no-check-certificates', '--socket-timeout', '10', '--extractor-args', 'youtube:player_client=ios,mweb', ...args]]),
   ];
 
   let lastErr;
@@ -172,9 +171,6 @@ async function runYtdlp(args, { platform = 'youtube', timeoutMs = 25000 } = {}) 
       return await spawnYtdlp(cmdArgs, { timeoutMs });
     } catch (e) {
       lastErr = e;
-      if (!/Sign in to confirm|not a bot|Failed to extract|reloaded|format is not available|age|403/i.test(e.message)) {
-        throw e;
-      }
     }
   }
   throw lastErr;
@@ -238,7 +234,6 @@ async function prepareFile(media, job, key) {
   const attempt = (extraArgs) =>
     new Promise((resolve, reject) => {
       const args = [
-        '--force-ipv4',
         ...extraArgs,
         ...job.args,
         '--no-playlist',
@@ -249,7 +244,7 @@ async function prepareFile(media, job, key) {
         '--buffer-size', '16K',
         '--retries', '3',
         '--fragment-retries', '3',
-        '--socket-timeout', '20',
+        '--socket-timeout', '15',
         '-o', template,
         media.url,
       ];
@@ -284,14 +279,13 @@ async function prepareFile(media, job, key) {
     }
 
     const plans = [
-      [],
+      ['--extractor-args', 'youtube:player_client=android_vr'],
       ...(cookies.length > 0
         ? [
-            [...cookies],
             ['--extractor-args', 'youtube:player_client=tv_embedded,mweb', ...cookies],
+            ['--extractor-args', 'youtube:player_client=web_creator,mweb', ...cookies],
           ]
-        : []),
-      ['--extractor-args', 'youtube:player_client=android_vr'],
+        : [['--extractor-args', 'youtube:player_client=ios,mweb']]),
     ];
 
     let lastErr;
@@ -300,9 +294,6 @@ async function prepareFile(media, job, key) {
         return await attempt(planArgs);
       } catch (e) {
         lastErr = e;
-        if (!/Sign in to confirm|not a bot|Failed to extract|reloaded|format is not available|age|403/i.test(e.message)) {
-          throw e;
-        }
       }
     }
     throw lastErr;
