@@ -1,8 +1,7 @@
 /**
- * YTPull API — fast YouTube search & download backend
- * ------------------------------------------------------------
+ * YTPull API — All-in-One Media Downloader (YouTube, Instagram, Snapchat)
+ * -----------------------------------------------------------------------
  * Created by Sahil Pathak
- * GitHub: https://github.com/sahilpathak
  */
 
 import express from 'express';
@@ -62,44 +61,77 @@ app.use(express.json({ limit: '16kb' }));
 /* ------------------------------------------------------------------ */
 
 const YT_HOSTS = ['youtube.com', 'www.youtube.com', 'm.youtube.com', 'music.youtube.com', 'youtu.be'];
+const IG_HOSTS = ['instagram.com', 'www.instagram.com', 'm.instagram.com', 'instagr.am'];
+const SC_HOSTS = ['snapchat.com', 'www.snapchat.com', 'story.snapchat.com', 't.snapchat.com'];
+
 const infoCache = new Map();
 const searchCache = new Map();
 
-function parseVideoId(raw) {
+function detectMedia(raw) {
   if (!raw || typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+
+  if (/^[\w-]{11}$/.test(trimmed)) {
+    return {
+      platform: 'youtube',
+      id: trimmed,
+      url: `https://www.youtube.com/watch?v=${trimmed}`,
+    };
+  }
+
   let url;
   try {
-    url = new URL(raw.trim());
+    url = new URL(trimmed);
   } catch {
-    if (/^[\w-]{11}$/.test(raw.trim())) return raw.trim();
     return null;
   }
-  const host = url.hostname.replace(/^www\./, '');
-  if (!YT_HOSTS.some(h => h.replace(/^www\./, '') === host)) return null;
 
-  if (host === 'youtu.be') {
-    const id = url.pathname.split('/').filter(Boolean)[0];
-    return id && /^[\w-]{11}$/.test(id) ? id : null;
+  const host = url.hostname.replace(/^www\./, '').toLowerCase();
+
+  if (YT_HOSTS.some(h => h.replace(/^www\./, '') === host)) {
+    if (host === 'youtu.be') {
+      const id = url.pathname.split('/').filter(Boolean)[0];
+      if (id && /^[\w-]{11}$/.test(id)) {
+        return { platform: 'youtube', id, url: `https://www.youtube.com/watch?v=${id}` };
+      }
+      return null;
+    }
+    const v = url.searchParams.get('v');
+    if (v && /^[\w-]{11}$/.test(v)) {
+      return { platform: 'youtube', id: v, url: `https://www.youtube.com/watch?v=${v}` };
+    }
+    const m = url.pathname.match(/\/(?:shorts|embed|live|v)\/([\w-]{11})/);
+    if (m) {
+      return { platform: 'youtube', id: m[1], url: `https://www.youtube.com/watch?v=${m[1]}` };
+    }
+    return null;
   }
-  const v = url.searchParams.get('v');
-  if (v && /^[\w-]{11}$/.test(v)) return v;
-  const m = url.pathname.match(/\/(?:shorts|embed|live|v)\/([\w-]{11})/);
-  return m ? m[1] : null;
+
+  if (IG_HOSTS.some(h => h.replace(/^www\./, '') === host)) {
+    const cleanPath = url.pathname.replace(/\/+$/, '');
+    if (!cleanPath || cleanPath === '/') return null;
+    const cleanUrl = `https://www.instagram.com${cleanPath}/`;
+    const id = 'ig_' + crypto.createHash('sha1').update(cleanUrl).digest('hex').slice(0, 12);
+    return { platform: 'instagram', id, url: cleanUrl };
+  }
+
+  if (SC_HOSTS.some(h => h.replace(/^www\./, '') === host)) {
+    const cleanUrl = `${url.origin}${url.pathname}`;
+    const id = 'sc_' + crypto.createHash('sha1').update(cleanUrl).digest('hex').slice(0, 12);
+    return { platform: 'snapchat', id, url: cleanUrl };
+  }
+
+  return null;
 }
 
-function normalisedUrl(raw) {
-  const id = parseVideoId(raw);
-  return id ? `https://www.youtube.com/watch?v=${id}` : null;
-}
-
-function spawnYtdlp(args, { timeoutMs = 35000 } = {}) {
+function spawnYtdlp(args, { timeoutMs = 40000 } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(YTDLP, args, { stdio: ['ignore', 'pipe', 'pipe'] });
     let out = '';
     let err = '';
     const timer = setTimeout(() => {
       child.kill('SIGKILL');
-      reject(new Error('Timed out while talking to YouTube. Try again.'));
+      reject(new Error('Timed out while fetching media. Please try again.'));
     }, timeoutMs);
 
     child.stdout.on('data', d => { out += d.toString(); });
@@ -113,23 +145,36 @@ function spawnYtdlp(args, { timeoutMs = 35000 } = {}) {
   });
 }
 
-/* fetch full formats (1080p/720p): prefer cookie-authenticated client first */
-async function runYtdlp(args, opts = {}) {
+async function runYtdlp(args, { platform = 'youtube', timeoutMs = 40000 } = {}) {
+  if (platform !== 'youtube') {
+    return await spawnYtdlp(
+      [
+        '--force-ipv4',
+        '--no-check-certificates',
+        '--user-agent',
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        ...args,
+      ],
+      { timeoutMs }
+    );
+  }
+
   const cookies = getCookieArgs();
   const attempts = [
     ...(cookies.length > 0
       ? [
           ['--force-ipv4', '--no-check-certificates', '--extractor-args', 'youtube:player_client=tv_embedded,mweb', ...cookies, ...args],
-          ['--force-ipv4', '--no-check-certificates', '--extractor-args', 'youtube:player_client=web,mweb', ...cookies, ...args],
+          ['--force-ipv4', '--no-check-certificates', '--extractor-args', 'youtube:player_client=web_creator,mweb', ...cookies, ...args],
         ]
       : []),
+    ['--force-ipv4', '--no-check-certificates', '--extractor-args', 'youtube:player_client=ios', ...args],
     ['--force-ipv4', '--no-check-certificates', '--extractor-args', 'youtube:player_client=android_vr', ...args],
   ];
 
   let lastErr;
   for (const cmdArgs of attempts) {
     try {
-      return await spawnYtdlp(cmdArgs, opts);
+      return await spawnYtdlp(cmdArgs, { timeoutMs });
     } catch (e) {
       lastErr = e;
       if (!/Sign in to confirm|not a bot|Failed to extract|reloaded|format is not available|age/i.test(e.message)) {
@@ -142,21 +187,27 @@ async function runYtdlp(args, opts = {}) {
 
 const inflight = new Map();
 
-function buildJob({ type, height, bitrate }) {
+function buildJob({ type, height, platform }) {
   if (type === 'audio') {
-    const abr = Math.min(Math.max(parseInt(bitrate, 10) || 192, 48), 320);
-    if (!HAS_FFMPEG) {
+    if (platform === 'youtube') {
       return { ext: 'm4a', args: ['-f', 'ba[ext=m4a]/ba/b'] };
+    }
+    if (!HAS_FFMPEG) {
+      return { ext: 'm4a', args: ['-f', 'ba/b'] };
     }
     return {
       ext: 'mp3',
-      args: [
-        '-f', 'ba[ext=m4a]/ba/b',
-        '-x',
-        '--audio-format', 'mp3',
-        '--audio-quality', `${abr}k`,
-        '--postprocessor-args', 'ffmpeg:-q:a 4 -threads 2',
-      ],
+      args: ['-x', '--audio-format', 'mp3', '--audio-quality', '192k'],
+    };
+  }
+
+  if (platform !== 'youtube') {
+    if (!HAS_FFMPEG) {
+      return { ext: 'mp4', args: ['-f', 'b[ext=mp4]/b'] };
+    }
+    return {
+      ext: 'mp4',
+      args: ['-f', 'bv*+ba/b[ext=mp4]/b', '--merge-output-format', 'mp4'],
     };
   }
 
@@ -176,7 +227,7 @@ function buildJob({ type, height, bitrate }) {
   };
 }
 
-async function prepareFile(url, job, key) {
+async function prepareFile(media, job, key) {
   const target = path.join(CACHE_DIR, `${key}.${job.ext}`);
 
   if (fs.existsSync(target) && fs.statSync(target).size > 0) return target;
@@ -185,13 +236,12 @@ async function prepareFile(url, job, key) {
   const template = path.join(CACHE_DIR, `${key}.%(ext)s`);
   const cookies = getCookieArgs();
 
-  const attempt = (useCookies, clientArg) =>
+  const attempt = (extraArgs) =>
     new Promise((resolve, reject) => {
       const args = [
         '--force-ipv4',
-        '--extractor-args', clientArg,
+        ...extraArgs,
         ...job.args,
-        ...(useCookies ? cookies : []),
         '--no-playlist',
         '--no-warnings',
         '--no-check-certificates',
@@ -200,7 +250,7 @@ async function prepareFile(url, job, key) {
         '--retries', '2',
         '--socket-timeout', '15',
         '-o', template,
-        url,
+        media.url,
       ];
 
       const child = spawn(YTDLP, args, { stdio: ['ignore', 'ignore', 'pipe'] });
@@ -225,18 +275,28 @@ async function prepareFile(url, job, key) {
     });
 
   const task = (async () => {
-    const plans = cookies.length > 0
-      ? [
-          [true, 'youtube:player_client=tv_embedded,mweb'],
-          [true, 'youtube:player_client=web,mweb'],
-          [false, 'youtube:player_client=android_vr'],
-        ]
-      : [[false, 'youtube:player_client=android_vr']];
+    if (media.platform !== 'youtube') {
+      return await attempt([
+        '--user-agent',
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      ]);
+    }
+
+    const plans = [
+      ...(cookies.length > 0
+        ? [
+            ['--extractor-args', 'youtube:player_client=tv_embedded,mweb', ...cookies],
+            ['--extractor-args', 'youtube:player_client=web_creator,mweb', ...cookies],
+          ]
+        : []),
+      ['--extractor-args', 'youtube:player_client=ios'],
+      ['--extractor-args', 'youtube:player_client=android_vr'],
+    ];
 
     let lastErr;
-    for (const [useCookies, clientArg] of plans) {
+    for (const planArgs of plans) {
       try {
-        return await attempt(useCookies, clientArg);
+        return await attempt(planArgs);
       } catch (e) {
         lastErr = e;
         if (!/Sign in to confirm|not a bot|Failed to extract|reloaded|format is not available|age/i.test(e.message)) {
@@ -262,7 +322,13 @@ function sendFileWithRange(req, res, filePath, downloadName) {
   const stat = fs.statSync(filePath);
   const range = req.headers.range;
 
-  res.setHeader('Content-Type', downloadName.endsWith('.mp3') ? 'audio/mpeg' : 'video/mp4');
+  const contentType = downloadName.endsWith('.mp3')
+    ? 'audio/mpeg'
+    : downloadName.endsWith('.m4a')
+    ? 'audio/mp4'
+    : 'video/mp4';
+
+  res.setHeader('Content-Type', contentType);
   res.setHeader('Accept-Ranges', 'bytes');
   res.setHeader(
     'Content-Disposition',
@@ -292,11 +358,11 @@ function sendFileWithRange(req, res, filePath, downloadName) {
 }
 
 function safeName(title, ext) {
-  const base = (title || 'video')
+  const base = (title || 'media')
     .replace(/[\\/:*?"<>|]+/g, '')
     .replace(/\s+/g, ' ')
     .trim()
-    .slice(0, 90) || 'video';
+    .slice(0, 90) || 'media';
   return `${base}.${ext}`;
 }
 
@@ -309,6 +375,8 @@ app.get('/api/health', (_req, res) => {
     ok: true,
     service: 'ytpull-api',
     by: 'Sahil Pathak',
+    supports: ['youtube', 'instagram', 'snapchat'],
+    ffmpeg: HAS_FFMPEG,
     cookiesLoaded: getCookieArgs().length > 0,
     uptime: process.uptime(),
   });
@@ -327,12 +395,10 @@ app.get('/api/search', async (req, res) => {
   }
 
   try {
-    const raw = await runYtdlp([
-      '--flat-playlist',
-      '--no-warnings',
-      '-J',
-      `ytsearch8:${q}`,
-    ]);
+    const raw = await runYtdlp(
+      ['--flat-playlist', '--no-warnings', '-J', `ytsearch8:${q}`],
+      { platform: 'youtube' }
+    );
     const d = JSON.parse(raw);
 
     const results = (d.entries || [])
@@ -360,31 +426,40 @@ app.get('/api/search', async (req, res) => {
 });
 
 app.get('/api/info', async (req, res) => {
-  const url = normalisedUrl(req.query.url);
-  if (!url) {
-    return res.status(400).json({ error: 'That does not look like a YouTube link. Paste a full video URL.' });
+  const media = detectMedia(req.query.url);
+  if (!media) {
+    return res.status(400).json({
+      error: 'Paste a valid YouTube, Instagram, or Snapchat link — or type a song name to search.',
+    });
   }
 
-  const id = parseVideoId(url);
-  const cached = infoCache.get(id);
+  const cached = infoCache.get(media.id);
   if (cached && Date.now() - cached.ts < 1000 * 60 * 30) {
     return res.json(cached.data);
   }
 
   try {
-    const raw = await runYtdlp(['-J', '--no-playlist', '--no-warnings', url]);
-    const d = JSON.parse(raw);
+    const raw = await runYtdlp(
+      ['-J', '--no-playlist', '--no-warnings', media.url],
+      { platform: media.platform }
+    );
+    const parsed = JSON.parse(raw);
+    const d = Array.isArray(parsed.entries) && parsed.entries.length > 0 ? parsed.entries[0] : parsed;
 
     const heights = new Set();
     for (const f of d.formats || []) {
       if (f.vcodec && f.vcodec !== 'none' && f.height) heights.add(f.height);
     }
 
+    const defaultHeights =
+      media.platform === 'youtube' ? [1080, 720, 480, 360] : [1080, 720];
+
     const payload = {
-      id: d.id,
-      title: d.title,
-      author: d.uploader || d.channel || '',
-      channelUrl: d.channel_url || '',
+      id: d.id || media.id,
+      platform: media.platform,
+      title: d.title || `${media.platform.toUpperCase()} Video`,
+      author: d.uploader || d.channel || d.creator || media.platform.toUpperCase(),
+      channelUrl: d.channel_url || d.uploader_url || '',
       duration: d.duration || 0,
       durationLabel: formatDuration(d.duration || 0),
       views: d.view_count || 0,
@@ -392,50 +467,59 @@ app.get('/api/info', async (req, res) => {
       uploaded: d.upload_date || '',
       thumbnail:
         d.thumbnail ||
-        `https://i.ytimg.com/vi/${d.id}/maxresdefault.jpg`,
-      heights: heights.size > 0 ? [...heights].sort((a, b) => b - a) : [1080, 720, 480, 360],
+        (media.platform === 'youtube' ? `https://i.ytimg.com/vi/${d.id}/maxresdefault.jpg` : ''),
+      heights: heights.size > 0 ? [...heights].sort((a, b) => b - a) : defaultHeights,
       isLive: !!d.is_live,
     };
 
-    infoCache.set(id, { ts: Date.now(), data: payload });
+    infoCache.set(media.id, { ts: Date.now(), data: payload });
     res.json(payload);
   } catch (e) {
-    res.status(502).json({ error: cleanError(e.message) });
+    res.status(502).json({ error: cleanError(e.message, media.platform) });
   }
 });
 
 app.get('/api/download', async (req, res) => {
-  const url = normalisedUrl(req.query.url);
-  if (!url) return res.status(400).json({ error: 'Invalid YouTube link.' });
+  const media = detectMedia(req.query.url);
+  if (!media) {
+    return res.status(400).json({ error: 'Invalid YouTube, Instagram, or Snapchat link.' });
+  }
 
   const type = req.query.type === 'audio' ? 'audio' : 'video';
   const job = buildJob({
     type,
     height: req.query.height,
-    bitrate: req.query.bitrate,
+    platform: media.platform,
   });
 
-  const id = parseVideoId(url);
   const key = crypto
     .createHash('sha1')
-    .update(`${id}|${type}|${req.query.height || ''}|${req.query.bitrate || ''}`)
+    .update(`${media.id}|${type}|${req.query.height || ''}|${req.query.bitrate || ''}`)
     .digest('hex')
     .slice(0, 20);
 
-  const cachedTitle = infoCache.get(id)?.data?.title;
-  const title = req.query.title || cachedTitle || `ytpull-${id}`;
+  const cachedTitle = infoCache.get(media.id)?.data?.title;
+  const title = req.query.title || cachedTitle || `ytpull-${media.id}`;
 
   try {
-    const file = await prepareFile(url, job, key);
+    const file = await prepareFile(media, job, key);
     sendFileWithRange(req, res, file, safeName(title, job.ext));
   } catch (e) {
-    if (!res.headersSent) res.status(502).json({ error: cleanError(e.message) });
+    if (!res.headersSent) res.status(502).json({ error: cleanError(e.message, media.platform) });
   }
 });
 
-function cleanError(msg) {
+function cleanError(msg, platform = 'youtube') {
   const m = String(msg || '').replace(/\x1b\[[0-9;]*m/g, '');
-  if (/Private video|unavailable|removed/i.test(m)) return 'This video is private or unavailable.';
+  if (/Private video|unavailable|removed/i.test(m)) {
+    return 'This video is private or unavailable.';
+  }
+  if (platform === 'instagram' && /login|rate-limit|cookies|429/i.test(m)) {
+    return 'Instagram temporarily blocked this request or the reel is private. Try a public Reel link.';
+  }
+  if (platform === 'snapchat' && /404|not found|unavailable/i.test(m)) {
+    return 'This Snapchat Spotlight/Story link is private or expired.';
+  }
   return m.slice(0, 400) || 'Something went wrong.';
 }
 
@@ -469,24 +553,10 @@ setInterval(sweepCache, 1000 * 60 * 30).unref();
 /* the website itself — same server, same port, one URL               */
 /* ------------------------------------------------------------------ */
 
-const OWNER_BANNER = `
-<div style="text-align:center;padding:22px 16px 10px;background:#08080b;font-family:system-ui,-apple-system,sans-serif;border-bottom:1px solid rgba(255,255,255,0.06);">
-  <div style="font-size:11px;letter-spacing:3.5px;text-transform:uppercase;color:#a1a1aa;margin-bottom:4px;">
-    CREATED &amp; DEVELOPED BY
-  </div>
-  <h1 style="margin:0;font-size:clamp(30px,6.5vw,52px);font-weight:900;letter-spacing:2px;background:linear-gradient(90deg,#ff3d57,#ff8fa3,#ffffff);-webkit-background-clip:text;-webkit-text-fill-color:transparent;">
-    SAHIL PATHAK
-  </h1>
-</div>
-`;
-
 if (fs.existsSync(DIST)) {
   app.use(express.static(DIST, { maxAge: '1h', index: false }));
   app.get(/^\/(?!api\/).*/, (_req, res) => {
-    const indexPath = path.join(DIST, 'index.html');
-    let html = fs.readFileSync(indexPath, 'utf8');
-    html = html.replace('<div id="root"></div>', `${OWNER_BANNER}<div id="root"></div>`);
-    res.type('html').send(html);
+    res.sendFile(path.join(DIST, 'index.html'));
   });
 } else {
   app.get('/', (_req, res) => {
