@@ -18,9 +18,30 @@ const DIST = path.join(__dirname, 'dist');
 
 function resolveYtdlp() {
   if (process.env.YTDLP_PATH) return process.env.YTDLP_PATH;
+  const tmpBin = path.join(os.tmpdir(), process.platform === 'win32' ? 'yt-dlp.exe' : 'yt-dlp');
   const local = path.join(__dirname, 'bin', process.platform === 'win32' ? 'yt-dlp.exe' : 'yt-dlp');
-  if (fs.existsSync(local)) return local;
-  return 'yt-dlp';
+  const source = fs.existsSync(local) ? local : '/usr/local/bin/yt-dlp';
+
+  if (fs.existsSync(source) && process.platform !== 'win32') {
+    try {
+      if (!fs.existsSync(tmpBin)) {
+        fs.copyFileSync(source, tmpBin);
+        fs.chmodSync(tmpBin, 0o755);
+      }
+      execFileSync(tmpBin, ['-U'], { stdio: 'ignore', timeout: 25000 });
+      return tmpBin;
+    } catch {
+      /* fallback below */
+    }
+  }
+
+  const bin = fs.existsSync(local) ? local : 'yt-dlp';
+  try {
+    execFileSync(bin, ['-U'], { stdio: 'ignore', timeout: 25000 });
+  } catch {
+    /* ignore if read-only */
+  }
+  return bin;
 }
 const YTDLP = resolveYtdlp();
 
