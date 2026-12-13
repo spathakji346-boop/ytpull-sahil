@@ -3,15 +3,6 @@
  * ------------------------------------------------------------
  * Created by Sahil Pathak
  * GitHub: https://github.com/sahilpathak
- *
- * What this file does:
- *   1. /api/info      -> takes a YouTube link, returns title / thumbnail / available qualities
- *   2. /api/download  -> turns that link into a real MP4 or MP3 file
- *   3. /api/health    -> tiny ping endpoint (used by the frontend to check the server is alive)
- *
- * Why a backend is needed at all:
- *   YouTube blocks direct downloads from a browser (CORS + signed URLs + throttling).
- *   yt-dlp running on a server solves the signature and streams the file at full CDN speed.
  */
 
 import express from 'express';
@@ -47,20 +38,28 @@ const HAS_FFMPEG = (() => {
 })();
 
 const CACHE_DIR = process.env.CACHE_DIR || path.join(os.tmpdir(), 'ytpull-cache');
+fs.mkdirSync(CACHE_DIR, { recursive: true });
 
-/* optional cookies.txt -> unlocks private / age-restricted / bot-checked videos */
-const COOKIE_ARGS =
-  process.env.COOKIES_FILE && fs.existsSync(process.env.COOKIES_FILE)
-    ? ['--cookies', process.env.COOKIES_FILE]
-    : [];
+/* Copy cookies.txt to writable /tmp so yt-dlp doesn't fail on Render's read-only /etc/secrets */
+function resolveWritableCookies() {
+  const src = process.env.COOKIES_FILE || (fs.existsSync('/etc/secrets/cookies.txt') ? '/etc/secrets/cookies.txt' : '');
+  if (!src || !fs.existsSync(src)) return [];
+  try {
+    const dest = path.join(os.tmpdir(), 'ytpull-cookies.txt');
+    fs.copyFileSync(src, dest);
+    return ['--cookies', dest];
+  } catch {
+    return ['--cookies', src];
+  }
+}
+const COOKIE_ARGS = resolveWritableCookies();
 
-/* optional proxy -> routes yt-dlp traffic through a residential proxy if configured */
+/* optional proxy */
 const PROXY_ARGS =
   process.env.YTDLP_PROXY && process.env.YTDLP_PROXY.trim()
     ? ['--proxy', process.env.YTDLP_PROXY.trim()]
     : [];
 
-/* base runtime flags so yt-dlp can solve YouTube's JS challenges cleanly */
 const BASE_ARGS = [
   '--no-check-certificates',
   '--force-ipv4',
@@ -69,10 +68,8 @@ const BASE_ARGS = [
   ...COOKIE_ARGS,
 ];
 
-const CACHE_TTL_MS = 1000 * 60 * 60 * 2; // files live 2 hours, then get cleaned up
+const CACHE_TTL_MS = 1000 * 60 * 60 * 2;
 const ALLOWED_ORIGIN = process.env.ALLOWED_ORIGIN || '*';
-
-fs.mkdirSync(CACHE_DIR, { recursive: true });
 
 const app = express();
 app.use(cors({ origin: ALLOWED_ORIGIN }));
@@ -90,7 +87,6 @@ function parseVideoId(raw) {
   try {
     url = new URL(raw.trim());
   } catch {
-    // people sometimes paste just the id
     if (/^[\w-]{11}$/.test(raw.trim())) return raw.trim();
     return null;
   }
@@ -112,7 +108,6 @@ function normalisedUrl(raw) {
   return id ? `https://www.youtube.com/watch?v=${id}` : null;
 }
 
-/** run yt-dlp once, no retry logic */
 function spawnYtdlp(args, { timeoutMs = 45000 } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(YTDLP, args, { stdio: ['ignore', 'pipe', 'pipe'] });
@@ -134,7 +129,6 @@ function spawnYtdlp(args, { timeoutMs = 45000 } = {}) {
   });
 }
 
-/** run yt-dlp; if YouTube throws a bot-check or player error, retry with tv_embedded client */
 async function runYtdlp(args, opts = {}) {
   const full = [...BASE_ARGS, ...args];
   try {
@@ -153,15 +147,11 @@ async function runYtdlp(args, opts = {}) {
   }
 }
 
-/** one task per cache key so two clicks don't download twice */
 const inflight = new Map();
 
-/** Build the yt-dlp format selector + output extension for a request */
 function buildJob({ type, height, bitrate }) {
   if (type === 'audio') {
     const abr = Math.min(Math.max(parseInt(bitrate, 10) || 192, 48), 320);
-
-    // ffmpeg converts to a clean mp3; without it we hand over the original m4a
     if (!HAS_FFMPEG) {
       return { ext: 'm4a', args: ['-f', 'ba[ext=m4a]/ba/b'] };
     }
@@ -172,7 +162,6 @@ function buildJob({ type, height, bitrate }) {
   }
 
   let h = Math.min(Math.max(parseInt(height, 10) || 720, 144), 2160);
-  // a single progressive file (no merge) is all we can do without ffmpeg
   if (!HAS_FFMPEG) {
     h = Math.min(h, 720);
     return { ext: 'mp4', args: ['-f', `b[height<=${h}][ext=mp4]/b[height<=${h}]/b`] };
@@ -181,7 +170,6 @@ function buildJob({ type, height, bitrate }) {
   return {
     ext: 'mp4',
     args: [
-      // best video up to the requested height + best audio, merged into mp4
       '-f',
       `bv*[height<=${h}][ext=mp4]+ba[ext=m4a]/bv*[height<=${h}]+ba/b[height<=${h}][ext=mp4]/b[height<=${h}]/b`,
       '--merge-output-format', 'mp4',
@@ -189,14 +177,12 @@ function buildJob({ type, height, bitrate }) {
   };
 }
 
-/** Download into the cache folder, return the final file path. */
 async function prepareFile(url, job, key) {
   const target = path.join(CACHE_DIR, `${key}.${job.ext}`);
 
   if (fs.existsSync(target) && fs.statSync(target).size > 0) return target;
   if (inflight.has(key)) return inflight.get(key);
 
-  // yt-dlp appends the real extension itself, so we give it a template
   const template = path.join(CACHE_DIR, `${key}.%(ext)s`);
 
   const attempt = (extra = []) =>
@@ -207,7 +193,6 @@ async function prepareFile(url, job, key) {
         ...BASE_ARGS,
         '--no-playlist',
         '--no-warnings',
-        // 4 parallel connections = big speed win on YouTube's DASH fragments
         '--concurrent-fragments', '4',
         '--retries', '3',
         '--socket-timeout', '20',
@@ -240,7 +225,6 @@ async function prepareFile(url, job, key) {
     try {
       return await attempt(['--extractor-args', 'youtube:player_client=tv_embedded,mediaconnect']);
     } catch (e) {
-      // YouTube sometimes asks a server IP to "confirm you're not a bot"
       if (/Sign in to confirm|not a bot|player response/i.test(e.message)) {
         try {
           return await attempt(['--extractor-args', 'youtube:player_client=android,web_safari']);
@@ -252,7 +236,6 @@ async function prepareFile(url, job, key) {
     }
   })()
     .catch(err => {
-      // clear half-finished junk for this key
       for (const f of fs.readdirSync(CACHE_DIR)) {
         if (f.startsWith(key + '.')) fs.rmSync(path.join(CACHE_DIR, f), { force: true });
       }
@@ -264,7 +247,6 @@ async function prepareFile(url, job, key) {
   return task;
 }
 
-/** Serve a file with HTTP Range support so the browser can resume / seek. */
 function sendFileWithRange(req, res, filePath, downloadName) {
   const stat = fs.statSync(filePath);
   const range = req.headers.range;
@@ -322,6 +304,34 @@ app.get('/api/health', (_req, res) => {
   });
 });
 
+app.get('/api/search', async (req, res) => {
+  const q = String(req.query.q || '').trim();
+  if (!q) return res.status(400).json({ error: 'Enter a song or video name.' });
+
+  try {
+    const raw = await spawnYtdlp(
+      [...BASE_ARGS, '--flat-playlist', '--dump-single-json', '--no-warnings', `ytsearch8:${q}`],
+      { timeoutMs: 30000 }
+    );
+    const parsed = JSON.parse(raw);
+    const results = (parsed.entries || [])
+      .filter(e => e && e.id)
+      .map(e => ({
+        id: e.id,
+        title: e.title || 'Untitled',
+        author: e.uploader || e.channel || '',
+        duration: e.duration || 0,
+        durationLabel: formatDuration(e.duration || 0),
+        views: e.view_count || 0,
+        thumbnail: `https://i.ytimg.com/vi/${e.id}/hqdefault.jpg`,
+        url: `https://www.youtube.com/watch?v=${e.id}`,
+      }));
+    res.json({ results });
+  } catch (e) {
+    res.status(502).json({ error: cleanError(e.message) });
+  }
+});
+
 app.get('/api/info', async (req, res) => {
   const url = normalisedUrl(req.query.url);
   if (!url) {
@@ -332,7 +342,6 @@ app.get('/api/info', async (req, res) => {
     const raw = await runYtdlp(['-J', '--no-playlist', '--no-warnings', url]);
     const d = JSON.parse(raw);
 
-    // collect every video height we can actually deliver
     const heights = new Set();
     for (const f of d.formats || []) {
       if (f.vcodec && f.vcodec !== 'none' && f.height) heights.add(f.height);
@@ -384,7 +393,7 @@ app.get('/api/download', async (req, res) => {
     });
     title = raw.trim().split('\n')[0] || 'video';
   } catch {
-    /* title is cosmetic, never block the download on it */
+    /* cosmetic */
   }
 
   try {
@@ -437,7 +446,6 @@ setInterval(sweepCache, 1000 * 60 * 30).unref();
 
 if (fs.existsSync(DIST)) {
   app.use(express.static(DIST, { maxAge: '1h', index: false }));
-  // every route that is not /api/* falls back to the single page app
   app.get(/^\/(?!api\/).*/, (_req, res) => {
     res.sendFile(path.join(DIST, 'index.html'));
   });
