@@ -53,6 +53,15 @@ function getCookieArgs() {
   return [];
 }
 
+function getYoutubeBaseArgs() {
+  return [
+    '--no-check-certificates',
+    '--js-runtimes', `node:${process.execPath}`,
+    '--extractor-args', 'youtube:player_client=android,web_safari,tv_embedded',
+    ...getCookieArgs(),
+  ];
+}
+
 const CACHE_TTL_MS = 1000 * 60 * 60 * 2;
 const ALLOWED_ORIGIN = process.env.ALLOWED_ORIGIN || '*';
 
@@ -160,24 +169,7 @@ async function runYtdlp(args, { platform = 'youtube', timeoutMs = 20000 } = {}) 
     );
   }
 
-  const cookies = getCookieArgs();
-  const attempts = [
-    ...(cookies.length > 0 ? [['--no-check-certificates', ...cookies, ...args]] : []),
-    ['--no-check-certificates', ...args],
-    ...(cookies.length > 0
-      ? [['--no-check-certificates', '--extractor-args', 'youtube:player_client=tv_embedded', ...cookies, ...args]]
-      : [['--no-check-certificates', '--extractor-args', 'youtube:player_client=tv_embedded', ...args]]),
-  ];
-
-  let lastErr;
-  for (const cmdArgs of attempts) {
-    try {
-      return await spawnYtdlp(cmdArgs, { timeoutMs });
-    } catch (e) {
-      lastErr = e;
-    }
-  }
-  throw lastErr;
+  return await spawnYtdlp([...getYoutubeBaseArgs(), ...args], { timeoutMs });
 }
 
 async function fetchYoutubeOembed(media) {
@@ -258,73 +250,52 @@ async function prepareFile(media, job, key) {
   if (inflight.has(key)) return inflight.get(key);
 
   const template = path.join(CACHE_DIR, `${key}.%(ext)s`);
-  const cookies = getCookieArgs();
 
-  const attempt = (extraArgs) =>
-    new Promise((resolve, reject) => {
-      const args = [
-        ...extraArgs,
-        ...job.args,
-        '--no-playlist',
-        '--no-warnings',
-        '--no-check-certificates',
-        '--no-part',
-        '--concurrent-fragments', '4',
-        '--buffer-size', '16K',
-        '--retries', '3',
-        '--fragment-retries', '3',
-        '--socket-timeout', '15',
-        '-o', template,
-        media.url,
-      ];
+  const extraArgs =
+    media.platform === 'youtube'
+      ? getYoutubeBaseArgs()
+      : [
+          '--no-check-certificates',
+          '--user-agent',
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        ];
 
-      const child = spawn(YTDLP, args, { stdio: ['ignore', 'ignore', 'pipe'] });
-      let err = '';
-      child.stderr.on('data', d => { err += d.toString(); });
-
-      child.on('error', e => reject(e));
-      child.on('close', code => {
-        const exists = fs.existsSync(target) && fs.statSync(target).size > 0;
-        if (code !== 0 || !exists) {
-          const tail = err
-            .replace(/\x1b\[[0-9;]*m/g, '')
-            .split('\n')
-            .map(l => l.trim())
-            .filter(l => l && !l.startsWith('[') && !/% of/.test(l))
-            .slice(-4)
-            .join(' ');
-          return reject(new Error(tail || 'Download failed.'));
-        }
-        resolve(target);
-      });
-    });
-
-  const task = (async () => {
-    if (media.platform !== 'youtube') {
-      return await attempt([
-        '--user-agent',
-        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-      ]);
-    }
-
-    const plans = [
-      ...(cookies.length > 0 ? [[...cookies]] : []),
-      [],
-      ...(cookies.length > 0
-        ? [['--extractor-args', 'youtube:player_client=tv_embedded', ...cookies]]
-        : [['--extractor-args', 'youtube:player_client=tv_embedded']]),
+  const task = new Promise((resolve, reject) => {
+    const args = [
+      ...extraArgs,
+      ...job.args,
+      '--no-playlist',
+      '--no-warnings',
+      '--no-part',
+      '--concurrent-fragments', '8',
+      '--buffer-size', '32K',
+      '--retries', '2',
+      '--fragment-retries', '2',
+      '--socket-timeout', '12',
+      '-o', template,
+      media.url,
     ];
 
-    let lastErr;
-    for (const planArgs of plans) {
-      try {
-        return await attempt(planArgs);
-      } catch (e) {
-        lastErr = e;
+    const child = spawn(YTDLP, args, { stdio: ['ignore', 'ignore', 'pipe'] });
+    let err = '';
+    child.stderr.on('data', d => { err += d.toString(); });
+
+    child.on('error', e => reject(e));
+    child.on('close', code => {
+      const exists = fs.existsSync(target) && fs.statSync(target).size > 0;
+      if (code !== 0 || !exists) {
+        const tail = err
+          .replace(/\x1b\[[0-9;]*m/g, '')
+          .split('\n')
+          .map(l => l.trim())
+          .filter(l => l && !l.startsWith('[') && !/% of/.test(l))
+          .slice(-4)
+          .join(' ');
+        return reject(new Error(tail || 'Download failed.'));
       }
-    }
-    throw lastErr;
-  })()
+      resolve(target);
+    });
+  })
     .catch(err => {
       for (const f of fs.readdirSync(CACHE_DIR)) {
         if (f.startsWith(key + '.')) fs.rmSync(path.join(CACHE_DIR, f), { force: true });
