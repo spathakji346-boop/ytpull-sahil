@@ -1,30 +1,25 @@
-# --- build frontend ---
-FROM node:20-bookworm-slim AS builder
+FROM node:20-bookworm-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3 \
+    ffmpeg \
+    curl \
+    ca-certificates \
+  && curl -L https://github.com/yt-dlp/yt-dlp-nightly-builds/releases/latest/download/yt-dlp -o /usr/local/bin/yt-dlp \
+  && chmod a+rx /usr/local/bin/yt-dlp \
+  && apt-get clean \
+  && rm -rf /var/lib/apt/lists/*
+
 WORKDIR /app
+
 COPY package*.json ./
-COPY scripts ./scripts
-RUN npm install --legacy-peer-deps
+RUN npm ci
+
 COPY . .
 RUN npm run build
 
-# --- runtime ---
-FROM node:20-bookworm-slim
-WORKDIR /app
-
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates \
-    curl \
-    ffmpeg \
-    python3 \
-    && curl -L https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp -o /usr/local/bin/yt-dlp \
-    && chmod a+rx /usr/local/bin/yt-dlp \
-    && rm -rf /var/lib/apt/lists/*
-
-COPY package*.json ./
-COPY --from=builder /app/node_modules ./node_modules
-COPY --from=builder /app/dist ./dist
-COPY server.js ./
-
 ENV NODE_ENV=production
+ENV PORT=8787
 EXPOSE 8787
+
 CMD ["node", "server.js"]
