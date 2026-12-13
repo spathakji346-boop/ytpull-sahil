@@ -1,6 +1,5 @@
 /**
  * YTPull API — All-in-One Media Downloader (YouTube, Instagram, Snapchat)
- * -----------------------------------------------------------------------
  * Created by Sahil Pathak
  */
 
@@ -55,10 +54,6 @@ fs.mkdirSync(CACHE_DIR, { recursive: true });
 const app = express();
 app.use(cors({ origin: ALLOWED_ORIGIN }));
 app.use(express.json({ limit: '16kb' }));
-
-/* ------------------------------------------------------------------ */
-/* helpers                                                            */
-/* ------------------------------------------------------------------ */
 
 const YT_HOSTS = ['youtube.com', 'www.youtube.com', 'm.youtube.com', 'music.youtube.com', 'youtu.be'];
 const IG_HOSTS = ['instagram.com', 'www.instagram.com', 'm.instagram.com', 'instagr.am'];
@@ -290,4 +285,286 @@ async function prepareFile(media, job, key) {
     const plans = [
       ...(cookies.length > 0
         ? [
-            ['--extractor-args', 'youtube:player_
+            ['--extractor-args', 'youtube:player_client=tv_embedded,mweb', ...cookies],
+            ['--extractor-args', 'youtube:player_client=web_creator,mweb', ...cookies],
+          ]
+        : []),
+      ['--extractor-args', 'youtube:player_client=android_vr'],
+    ];
+
+    let lastErr;
+    for (const planArgs of plans) {
+      try {
+        return await attempt(planArgs);
+      } catch (e) {
+        lastErr = e;
+        if (!/Sign in to confirm|not a bot|Failed to extract|reloaded|format is not available|age|403/i.test(e.message)) {
+          throw e;
+        }
+      }
+    }
+    throw lastErr;
+  })()
+    .catch(err => {
+      for (const f of fs.readdirSync(CACHE_DIR)) {
+        if (f.startsWith(key + '.')) fs.rmSync(path.join(CACHE_DIR, f), { force: true });
+      }
+      throw err;
+    })
+    .finally(() => inflight.delete(key));
+
+  inflight.set(key, task);
+  return task;
+}
+
+function sendFileWithRange(req, res, filePath, downloadName) {
+  const stat = fs.statSync(filePath);
+  const range = req.headers.range;
+
+  const contentType = downloadName.endsWith('.mp3')
+    ? 'audio/mpeg'
+    : downloadName.endsWith('.m4a')
+    ? 'audio/mp4'
+    : 'video/mp4';
+
+  res.setHeader('Content-Type', contentType);
+  res.setHeader('Accept-Ranges', 'bytes');
+  res.setHeader(
+    'Content-Disposition',
+    `attachment; filename="${downloadName.replace(/[^\w.\- ]+/g, '_')}"`
+  );
+  res.setHeader('Cache-Control', 'no-store');
+
+  if (!range) {
+    res.setHeader('Content-Length', stat.size);
+    return fs.createReadStream(filePath).pipe(res);
+  }
+
+  const m = /bytes=(\d*)-(\d*)/.exec(range);
+  let start = m && m[1] ? parseInt(m[1], 10) : 0;
+  let end = m && m[2] ? parseInt(m[2], 10) : stat.size - 1;
+  if (Number.isNaN(start) || start < 0) start = 0;
+  if (Number.isNaN(end) || end >= stat.size) end = stat.size - 1;
+  if (start > end) {
+    res.status(416).setHeader('Content-Range', `bytes */${stat.size}`);
+    return res.end();
+  }
+
+  res.status(206);
+  res.setHeader('Content-Range', `bytes ${start}-${end}/${stat.size}`);
+  res.setHeader('Content-Length', end - start + 1);
+  fs.createReadStream(filePath, { start, end }).pipe(res);
+}
+
+function safeName(title, ext) {
+  const base = (title || 'media')
+    .replace(/[\\/:*?"<>|]+/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 90) || 'media';
+  return `${base}.${ext}`;
+}
+
+app.get('/api/health', (_req, res) => {
+  res.json({
+    ok: true,
+    service: 'ytpull-api',
+    by: 'Sahil Pathak',
+    supports: ['youtube', 'instagram', 'snapchat'],
+    ffmpeg: HAS_FFMPEG,
+    cookiesLoaded: getCookieArgs().length > 0,
+    uptime: process.uptime(),
+  });
+});
+
+app.get('/api/search', async (req, res) => {
+  const q = String(req.query.q || '').trim();
+  if (!q) {
+    return res.status(400).json({ error: 'Search query is required.' });
+  }
+
+  const key = q.toLowerCase();
+  const cached = searchCache.get(key);
+  if (cached && Date.now() - cached.ts < 1000 * 60 * 30) {
+    return res.json(cached.data);
+  }
+
+  try {
+    const raw = await runYtdlp(
+      ['--flat-playlist', '--no-warnings', '-J', `ytsearch8:${q}`],
+      { platform: 'youtube' }
+    );
+    const d = JSON.parse(raw);
+
+    const results = (d.entries || [])
+      .filter(e => e && e.id)
+      .map(e => ({
+        id: e.id,
+        url: `https://www.youtube.com/watch?v=${e.id}`,
+        title: e.title || 'Untitled',
+        author: e.uploader || e.channel || '',
+        duration: e.duration || 0,
+        durationLabel: formatDuration(e.duration || 0),
+        views: e.view_count || 0,
+        thumbnail:
+          (Array.isArray(e.thumbnails) && e.thumbnails.length > 0
+            ? e.thumbnails[e.thumbnails.length - 1].url
+            : e.thumbnail) || `https://i.ytimg.com/vi/${e.id}/hqdefault.jpg`,
+      }));
+
+    const payload = { query: q, results };
+    searchCache.set(key, { ts: Date.now(), data: payload });
+    res.json(payload);
+  } catch (e) {
+    res.status(502).json({ error: cleanError(e.message) });
+  }
+});
+
+app.get('/api/info', async (req, res) => {
+  const media = detectMedia(req.query.url || req.query.videoId);
+  if (!media) {
+    return res.status(400).json({
+      error: 'Paste a valid YouTube, Instagram, or Snapchat link — or type a song name to search.',
+    });
+  }
+
+  const cached = infoCache.get(media.id);
+  if (cached && Date.now() - cached.ts < 1000 * 60 * 30) {
+    return res.json(cached.data);
+  }
+
+  try {
+    const raw = await runYtdlp(
+      ['-J', '--no-playlist', '--no-warnings', media.url],
+      { platform: media.platform }
+    );
+    const parsed = JSON.parse(raw);
+    const d = Array.isArray(parsed.entries) && parsed.entries.length > 0 ? parsed.entries[0] : parsed;
+
+    const heights = new Set();
+    for (const f of d.formats || []) {
+      if (f.vcodec && f.vcodec !== 'none' && f.height) heights.add(f.height);
+    }
+
+    const defaultHeights =
+      media.platform === 'youtube' ? [1080, 720, 480, 360] : [1080, 720];
+
+    const payload = {
+      id: d.id || media.id,
+      platform: media.platform,
+      title: d.title || `${media.platform.toUpperCase()} Video`,
+      author: d.uploader || d.channel || d.creator || media.platform.toUpperCase(),
+      channelUrl: d.channel_url || d.uploader_url || '',
+      duration: d.duration || 0,
+      durationLabel: formatDuration(d.duration || 0),
+      views: d.view_count || 0,
+      likes: d.like_count || 0,
+      uploaded: d.upload_date || '',
+      thumbnail:
+        d.thumbnail ||
+        (media.platform === 'youtube' ? `https://i.ytimg.com/vi/${d.id}/maxresdefault.jpg` : ''),
+      heights: heights.size > 0 ? [...heights].sort((a, b) => b - a) : defaultHeights,
+      isLive: !!d.is_live,
+    };
+
+    infoCache.set(media.id, { ts: Date.now(), data: payload });
+    res.json(payload);
+  } catch (e) {
+    res.status(502).json({ error: cleanError(e.message, media.platform) });
+  }
+});
+
+app.get('/api/download', async (req, res) => {
+  const media = detectMedia(req.query.url || req.query.videoId);
+  if (!media) {
+    return res.status(400).json({ error: 'Invalid YouTube, Instagram, or Snapchat link.' });
+  }
+
+  const type = req.query.type === 'audio' ? 'audio' : 'video';
+  const job = buildJob({
+    type,
+    height: req.query.height,
+    bitrate: req.query.bitrate,
+    platform: media.platform,
+  });
+
+  const key = crypto
+    .createHash('sha1')
+    .update(`${media.id}|${type}|${req.query.height || ''}|${req.query.bitrate || ''}`)
+    .digest('hex')
+    .slice(0, 20);
+
+  const cachedTitle = infoCache.get(media.id)?.data?.title;
+  const title = req.query.title || cachedTitle || `ytpull-${media.id}`;
+
+  try {
+    const file = await prepareFile(media, job, key);
+    sendFileWithRange(req, res, file, safeName(title, job.ext));
+  } catch (e) {
+    console.error('[download error]', e.message);
+    if (!res.headersSent) res.status(502).json({ error: cleanError(e.message, media.platform) });
+  }
+});
+
+function cleanError(msg, platform = 'youtube') {
+  const m = String(msg || '').replace(/\x1b\[[0-9;]*m/g, '');
+  if (/Private video|unavailable|removed/i.test(m)) {
+    return 'This video is private or unavailable.';
+  }
+  if (platform === 'instagram' && /login|rate-limit|cookies|429/i.test(m)) {
+    return 'Instagram temporarily blocked this request or the reel is private. Try a public Reel link.';
+  }
+  if (platform === 'snapchat' && /404|not found|unavailable/i.test(m)) {
+    return 'This Snapchat Spotlight/Story link is private or expired.';
+  }
+  return m.slice(0, 400) || 'Something went wrong.';
+}
+
+function formatDuration(sec) {
+  const s = Math.max(0, Math.round(sec));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const r = s % 60;
+  return h > 0
+    ? `${h}:${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`
+    : `${m}:${String(r).padStart(2, '0')}`;
+}
+
+function sweepCache() {
+  const now = Date.now();
+  for (const name of fs.readdirSync(CACHE_DIR)) {
+    const p = path.join(CACHE_DIR, name);
+    try {
+      if (now - fs.statSync(p).mtimeMs > CACHE_TTL_MS) fs.rmSync(p, { force: true });
+    } catch {
+      /* ignore */
+    }
+  }
+}
+sweepCache();
+setInterval(sweepCache, 1000 * 60 * 30).unref();
+
+if (fs.existsSync(DIST)) {
+  app.use(express.static(DIST, { maxAge: '1h', index: false }));
+  app.get(/^\/(?!api\/).*/, (_req, res) => {
+    res.sendFile(path.join(DIST, 'index.html'));
+  });
+} else {
+  app.get('/', (_req, res) => {
+    res
+      .status(200)
+      .type('html')
+      .send(
+        '<pre style="font:14px monospace;padding:24px;background:#08080b;color:#e8e8ee">' +
+          'YTPull API is running.\n\nBut the website has not been built yet.\n\n' +
+          'Run:\n  npm install\n  npm run build\n  npm start\n\n-Created by Sahil Pathak</pre>'
+      );
+  });
+}
+
+app.listen(PORT, () => {
+  console.log(`\n  YTPull running on http://localhost:${PORT}`);
+  console.log(`  yt-dlp: ${YTDLP}  |  ffmpeg: ${HAS_FFMPEG ? 'yes' : 'no (max 720p, m4a audio)'}`);
+  console.log(`  cookies: ${getCookieArgs().length > 0 ? 'loaded' : 'none'}`);
+  console.log(`  Created by Sahil Pathak\n`);
+});
