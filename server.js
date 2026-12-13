@@ -119,7 +119,7 @@ function detectMedia(raw) {
   return null;
 }
 
-function spawnYtdlp(args, { timeoutMs = 15000 } = {}) {
+function spawnYtdlp(args, { timeoutMs = 12000 } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(YTDLP, args, { stdio: ['ignore', 'pipe', 'pipe'] });
     let out = '';
@@ -140,12 +140,12 @@ function spawnYtdlp(args, { timeoutMs = 15000 } = {}) {
   });
 }
 
-async function runYtdlp(args, { platform = 'youtube', timeoutMs = 15000 } = {}) {
+async function runYtdlp(args, { platform = 'youtube', timeoutMs = 12000 } = {}) {
   if (platform !== 'youtube') {
     return await spawnYtdlp(
       [
         '--no-check-certificates',
-        '--socket-timeout', '10',
+        '--socket-timeout', '8',
         '--user-agent',
         'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
         ...args,
@@ -155,14 +155,12 @@ async function runYtdlp(args, { platform = 'youtube', timeoutMs = 15000 } = {}) 
   }
 
   const cookies = getCookieArgs();
+  const base = ['--no-check-certificates', '--socket-timeout', '8', '--js-runtimes', 'node'];
   const attempts = [
-    ['--no-check-certificates', '--socket-timeout', '10', '--extractor-args', 'youtube:player_client=android_vr', ...args],
+    [...base, '--extractor-args', 'youtube:player_client=android_vr', ...args],
     ...(cookies.length > 0
-      ? [
-          ['--no-check-certificates', '--socket-timeout', '10', '--extractor-args', 'youtube:player_client=tv_embedded,mweb', ...cookies, ...args],
-          ['--no-check-certificates', '--socket-timeout', '10', '--extractor-args', 'youtube:player_client=web_creator,mweb', ...cookies, ...args],
-        ]
-      : [['--no-check-certificates', '--socket-timeout', '10', '--extractor-args', 'youtube:player_client=ios,mweb', ...args]]),
+      ? [[...base, '--extractor-args', 'youtube:player_client=tv_embedded,mweb', ...cookies, ...args]]
+      : [[...base, '--extractor-args', 'youtube:player_client=web_safari', ...args]]),
   ];
 
   let lastErr;
@@ -174,6 +172,31 @@ async function runYtdlp(args, { platform = 'youtube', timeoutMs = 15000 } = {}) 
     }
   }
   throw lastErr;
+}
+
+/* Fast oEmbed fallback if YouTube throttles metadata on datacenter IP */
+async function fetchYoutubeOembed(media) {
+  const res = await fetch(
+    `https://www.youtube.com/oembed?url=${encodeURIComponent(media.url)}&format=json`,
+    { signal: AbortSignal.timeout(6000) }
+  );
+  if (!res.ok) throw new Error('Video is private or unavailable.');
+  const data = await res.json();
+  return {
+    id: media.id,
+    platform: 'youtube',
+    title: data.title || `YouTube Video (${media.id})`,
+    author: data.author_name || 'YouTube',
+    channelUrl: data.author_url || '',
+    duration: 0,
+    durationLabel: 'HD',
+    views: 0,
+    likes: 0,
+    uploaded: '',
+    thumbnail: data.thumbnail_url || `https://i.ytimg.com/vi/${media.id}/hqdefault.jpg`,
+    heights: [1080, 720, 480, 360],
+    isLive: false,
+  };
 }
 
 const inflight = new Map();
@@ -234,6 +257,7 @@ async function prepareFile(media, job, key) {
   const attempt = (extraArgs) =>
     new Promise((resolve, reject) => {
       const args = [
+        '--js-runtimes', 'node',
         ...extraArgs,
         ...job.args,
         '--no-playlist',
@@ -242,8 +266,8 @@ async function prepareFile(media, job, key) {
         '--no-part',
         '--concurrent-fragments', '4',
         '--buffer-size', '16K',
-        '--retries', '3',
-        '--fragment-retries', '3',
+        '--retries', '2',
+        '--fragment-retries', '2',
         '--socket-timeout', '15',
         '-o', template,
         media.url,
@@ -281,11 +305,8 @@ async function prepareFile(media, job, key) {
     const plans = [
       ['--extractor-args', 'youtube:player_client=android_vr'],
       ...(cookies.length > 0
-        ? [
-            ['--extractor-args', 'youtube:player_client=tv_embedded,mweb', ...cookies],
-            ['--extractor-args', 'youtube:player_client=web_creator,mweb', ...cookies],
-          ]
-        : [['--extractor-args', 'youtube:player_client=ios,mweb']]),
+        ? [['--extractor-args', 'youtube:player_client=tv_embedded,mweb', ...cookies]]
+        : [['--extractor-args', 'youtube:player_client=web_safari']]),
     ];
 
     let lastErr;
@@ -463,6 +484,15 @@ app.get('/api/info', async (req, res) => {
     infoCache.set(media.id, { ts: Date.now(), data: payload });
     res.json(payload);
   } catch (e) {
+    if (media.platform === 'youtube') {
+      try {
+        const fallback = await fetchYoutubeOembed(media);
+        infoCache.set(media.id, { ts: Date.now(), data: fallback });
+        return res.json(fallback);
+      } catch {
+        /* fall through to cleanError */
+      }
+    }
     res.status(502).json({ error: cleanError(e.message, media.platform) });
   }
 });
