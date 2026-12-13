@@ -189,6 +189,7 @@ async function fetchYoutubeOembed(media) {
   const data = await res.json();
   return {
     id: media.id,
+    url: media.url,
     platform: 'youtube',
     title: data.title || `YouTube Video (${media.id})`,
     author: data.author_name || 'YouTube',
@@ -471,6 +472,7 @@ app.get('/api/info', async (req, res) => {
 
     const payload = {
       id: d.id || media.id,
+      url: media.url,
       platform: media.platform,
       title: d.title || `${media.platform.toUpperCase()} Video`,
       author: d.uploader || d.channel || d.creator || media.platform.toUpperCase(),
