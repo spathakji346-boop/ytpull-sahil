@@ -1,4 +1,4 @@
-Import { useMemo, useRef, useState } from 'react'
+import { useMemo, useState } from 'react'
 import { motion } from 'framer-motion'
 import {
   Download,
@@ -8,15 +8,12 @@ import {
   Film,
   Clock,
   Eye,
-  X,
   CheckCircle2,
-  Gauge,
   User,
   ExternalLink,
 } from 'lucide-react'
 import type { VideoInfo } from '../lib/api'
 import { buildDownloadUrl, formatViews } from '../lib/api'
-import { downloadWithProgress, prettyBytes, type Progress } from '../lib/download'
 
 type Props = {
   info: VideoInfo
@@ -45,53 +42,36 @@ export function ResultCard({ info, onToast }: Props) {
   const [height, setHeight] = useState<number>(heights.includes(720) ? 720 : heights[0])
   const [bitrate, setBitrate] = useState<number>(192)
   const [playing, setPlaying] = useState(false)
-  const [progress, setProgress] = useState<Progress | null>(null)
   const [busy, setBusy] = useState(false)
-  const abortRef = useRef<AbortController | null>(null)
+  const [done, setDone] = useState(false)
 
   const uploadingDate = info.uploaded
     ? `${info.uploaded.slice(0, 4)}-${info.uploaded.slice(4, 6)}-${info.uploaded.slice(6, 8)}`
     : ''
 
-  async function startDownload() {
+  function startDownload() {
     if (busy) return
-    const controller = new AbortController()
-    abortRef.current = controller
     setBusy(true)
-    setProgress({ phase: 'preparing', loaded: 0, total: 0, percent: 0, speedBps: 0 })
+    setDone(false)
 
-    const url = buildDownloadUrl({ videoId: info.id, type: tab, height, bitrate })
-    const name = `${info.title}.${tab === 'video' ? 'mp4' : 'mp3'}`
+    const baseUrl = buildDownloadUrl({ videoId: info.id, type: tab, height, bitrate })
+    const sep = baseUrl.includes('?') ? '&' : '?'
+    const finalUrl = `${baseUrl}${sep}title=${encodeURIComponent(info.title)}`
 
-    try {
-      await downloadWithProgress(url, name, p => setProgress(p), controller.signal)
-      onToast('Saved to your downloads ✓', 'ok')
-    } catch (e) {
-      if ((e as Error).name === 'AbortError') {
-        onToast('Download cancelled', 'error')
-      } else {
-        onToast((e as Error).message || 'Download failed', 'error')
-      }
-    } finally {
+    // Direct navigation avoids blob: URL so Android app saves directly with .mp3/.mp4 filename
+    window.location.assign(finalUrl)
+
+    onToast(
+      `Preparing ${tab === 'video' ? `${height}p MP4` : `${bitrate} kbps MP3`}… check Downloads`,
+      'ok'
+    )
+
+    setTimeout(() => {
       setBusy(false)
-      abortRef.current = null
-      setTimeout(() => setProgress(null), 2500)
-    }
+      setDone(true)
+      setTimeout(() => setDone(false), 3500)
+    }, 3000)
   }
-
-  function cancel() {
-    abortRef.current?.abort()
-  }
-
-  const pct = progress?.percent ?? 0
-  const phaseText =
-    progress?.phase === 'preparing'
-      ? 'Server is preparing your file…'
-      : progress?.phase === 'saving'
-        ? 'Saving…'
-        : progress?.phase === 'done'
-          ? 'Done ✓'
-          : `${prettyBytes(progress?.loaded ?? 0)}${progress?.total ? ` / ${prettyBytes(progress.total)}` : ''}`
 
   return (
     <motion.div
@@ -226,36 +206,19 @@ export function ResultCard({ info, onToast }: Props) {
             </div>
 
             <div className="mt-auto pt-4">
-              {progress && (
-                <div className="mb-2.5">
-                  <div className="mb-1.5 flex items-center justify-between gap-2 text-[0.74rem]">
-                    <span className="flex min-w-0 items-center gap-1.5 text-text-2">
-                      {busy ? (
-                        <Loader2 size={12} className="animate-spin text-primary-main" />
-                      ) : (
-                        <CheckCircle2 size={12} className="text-[#4ade80]" />
-                      )}
-                      <span className="truncate">{phaseText}</span>
-                    </span>
-                    <span className="shrink-0 font-mono text-text-dark">
-                      {progress.speedBps > 0 && (
-                        <span className="mr-2 inline-flex items-center gap-1">
-                          <Gauge size={11} /> {prettyBytes(progress.speedBps)}/s
-                        </span>
-                      )}
-                      {pct > 0 ? `${Math.floor(pct)}%` : ''}
-                    </span>
-                  </div>
-                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/[0.07]">
-                    <div
-                      className={`h-full rounded-full transition-[width] duration-200 ${
-                        progress.phase === 'preparing'
-                          ? 'w-1/3 animate-pulse bg-primary-main/60'
-                          : 'bg-gradient-to-r from-primary-main to-accent-main'
-                      }`}
-                      style={progress.phase === 'preparing' ? undefined : { width: `${pct}%` }}
-                    />
-                  </div>
+              {(busy || done) && (
+                <div className="mb-2.5 flex items-center gap-1.5 text-[0.75rem] text-text-2">
+                  {busy ? (
+                    <>
+                      <Loader2 size={13} className="animate-spin text-primary-main" />
+                      <span>Server is preparing your file… download will start automatically.</span>
+                    </>
+                  ) : (
+                    <>
+                      <CheckCircle2 size={13} className="text-[#4ade80]" />
+                      <span>Download started — check your phone&apos;s Downloads folder.</span>
+                    </>
+                  )}
                 </div>
               )}
 
@@ -263,14 +226,9 @@ export function ResultCard({ info, onToast }: Props) {
                 <button onClick={startDownload} disabled={busy} className="btn-primary min-w-[180px] flex-1">
                   {busy ? <Loader2 size={17} className="animate-spin" /> : <Download size={17} strokeWidth={2.4} />}
                   {busy
-                    ? 'Downloading…'
+                    ? 'Preparing…'
                     : `Download ${tab === 'video' ? `${height}p MP4` : `${bitrate} kbps MP3`}`}
                 </button>
-                {busy && (
-                  <button onClick={cancel} className="btn-ghost" aria-label="Cancel download">
-                    <X size={15} /> Cancel
-                  </button>
-                )}
               </div>
               <p className="mt-2 text-[0.7rem] leading-relaxed text-text-dark">
                 First click warms the file up — YouTube streams it to the server, then it flies to you.
