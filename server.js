@@ -124,7 +124,7 @@ function detectMedia(raw) {
   return null;
 }
 
-function spawnYtdlp(args, { timeoutMs = 55000 } = {}) {
+function spawnYtdlp(args, { timeoutMs = 45000 } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(YTDLP, args, { stdio: ['ignore', 'pipe', 'pipe'] });
     let out = '';
@@ -145,11 +145,11 @@ function spawnYtdlp(args, { timeoutMs = 55000 } = {}) {
   });
 }
 
-async function runYtdlp(args, { platform = 'youtube', timeoutMs = 55000 } = {}) {
+/* Fast metadata fetch: android_vr first (1-2s), cookie clients as fallback */
+async function runYtdlp(args, { platform = 'youtube', timeoutMs = 45000 } = {}) {
   if (platform !== 'youtube') {
     return await spawnYtdlp(
       [
-        '--force-ipv4',
         '--no-check-certificates',
         '--user-agent',
         'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
@@ -161,13 +161,14 @@ async function runYtdlp(args, { platform = 'youtube', timeoutMs = 55000 } = {}) 
 
   const cookies = getCookieArgs();
   const attempts = [
+    ['--no-check-certificates', '--extractor-args', 'youtube:player_client=android_vr', ...args],
+    ['--no-check-certificates', ...args],
     ...(cookies.length > 0
       ? [
-          ['--force-ipv4', '--no-check-certificates', '--extractor-args', 'youtube:player_client=tv_embedded,mweb', ...cookies, ...args],
-          ['--force-ipv4', '--no-check-certificates', '--extractor-args', 'youtube:player_client=web_creator,mweb', ...cookies, ...args],
+          ['--no-check-certificates', '--extractor-args', 'youtube:player_client=tv_embedded,mweb', ...cookies, ...args],
+          ['--no-check-certificates', ...cookies, ...args],
         ]
       : []),
-    ['--force-ipv4', '--no-check-certificates', '--extractor-args', 'youtube:player_client=android_vr', ...args],
   ];
 
   let lastErr;
@@ -242,7 +243,6 @@ async function prepareFile(media, job, key) {
   const attempt = (extraArgs) =>
     new Promise((resolve, reject) => {
       const args = [
-        '--force-ipv4',
         ...extraArgs,
         ...job.args,
         '--no-playlist',
@@ -288,13 +288,14 @@ async function prepareFile(media, job, key) {
     }
 
     const plans = [
+      ['--extractor-args', 'youtube:player_client=android_vr'],
+      [],
       ...(cookies.length > 0
         ? [
             ['--extractor-args', 'youtube:player_client=tv_embedded,mweb', ...cookies],
-            ['--extractor-args', 'youtube:player_client=web_creator,mweb', ...cookies],
+            [...cookies],
           ]
         : []),
-      ['--extractor-args', 'youtube:player_client=android_vr'],
     ];
 
     let lastErr;
