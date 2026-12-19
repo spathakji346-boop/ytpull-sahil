@@ -1,215 +1,347 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
-import { Background } from './components/Background'
-import { NavBar } from './components/NavBar'
-import { Hero } from './components/Hero'
+import { useEffect, useRef, useState } from 'react'
+import {
+  Search,
+  Clipboard,
+  Download,
+  Loader2,
+  Film,
+  Music2,
+  Smartphone,
+  Sparkles,
+  CheckCircle2,
+  AlertCircle,
+} from 'lucide-react'
 import { ResultCard } from './components/ResultCard'
-import { Features } from './components/Features'
-import { Steps } from './components/Steps'
-import { Faq } from './components/Faq'
-import { Footer } from './components/Footer'
-import { SettingsModal } from './components/SettingsModal'
-import { Toast, type ToastState } from './components/Toast'
-import { fetchInfo, parseYouTubeId, type VideoInfo } from './lib/api'
+import type { VideoInfo } from './lib/api'
 
 type SearchItem = {
   id: string
-  url: string
   title: string
   author: string
   durationLabel: string
   thumbnail: string
+  url: string
 }
 
+type Mode = 'video' | 'shorts' | 'mp3'
+
+const YT_REGEX = /(youtube\.com\/(watch|shorts|embed|live)|youtu\.be\/)/i
+
 export default function App() {
-  const [url, setUrl] = useState(() => {
-    const fromQuery = new URLSearchParams(window.location.search).get('url')
-    return fromQuery || ''
-  })
+  const [input, setInput] = useState('')
+  const [mode, setMode] = useState<Mode>('video')
   const [loading, setLoading] = useState(false)
-  const [error, setError] = useState<string | null>(null)
   const [info, setInfo] = useState<VideoInfo | null>(null)
-  const [searchResults, setSearchResults] = useState<SearchItem[]>([])
-  const [showSettings, setShowSettings] = useState(false)
-  const [toast, setToast] = useState<ToastState>(null)
+  const [results, setResults] = useState<SearchItem[]>([])
+  const [toast, setToast] = useState<{ msg: string; kind: 'error' | 'ok' } | null>(null)
+  const lastAutoFetched = useRef('')
 
-  const lastId = useRef<string | null>(null)
-  const abortRef = useRef<AbortController | null>(null)
-  const resultRef = useRef<HTMLDivElement | null>(null)
-  const toastTimer = useRef<number | undefined>(undefined)
+  const showToast = (msg: string, kind: 'error' | 'ok' = 'error') => {
+    setToast({ msg, kind })
+    setTimeout(() => setToast(null), 4000)
+  }
 
-  useEffect(() => {
-    // eslint-disable-next-line no-console
-    console.log(
-      '%c YTPull %c Created by Sahil Pathak %c Frontend: React + Vite · Backend: Node + yt-dlp ',
-      'background:#ff3d57;color:#fff;font-weight:700;padding:3px 6px;border-radius:4px 0 0 4px',
-      'background:#ffb020;color:#1a1200;font-weight:700;padding:3px 6px',
-      'background:#15151d;color:#b9b9c6;padding:3px 6px;border-radius:0 4px 4px 0'
-    )
-  }, [])
-
-  const showToast = useCallback((msg: string, kind: 'ok' | 'error' = 'error') => {
-    setToast({ id: Date.now(), msg, kind })
-    window.clearTimeout(toastTimer.current)
-    toastTimer.current = window.setTimeout(() => setToast(null), 4800)
-  }, [])
-
-  const runFetch = useCallback(async (raw: string) => {
-    const trimmed = raw.trim()
-    if (!trimmed) {
-      setError('Paste a YouTube link or type a song name to search.')
-      setInfo(null)
-      setSearchResults([])
+  const handleFetch = async (rawValue?: string) => {
+    const q = (rawValue ?? input).trim()
+    if (!q) {
+      showToast('Paste a YouTube link or enter a song name.', 'error')
       return
     }
 
-    abortRef.current?.abort()
-    const controller = new AbortController()
-    abortRef.current = controller
-
     setLoading(true)
-    setError(null)
-
-    const id = parseYouTubeId(trimmed)
+    setInfo(null)
+    setResults([])
 
     try {
-      if (id) {
-        setSearchResults([])
-        const data = await fetchInfo(trimmed, controller.signal)
-        setInfo(data)
-        window.setTimeout(() => {
-          resultRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' })
-        }, 120)
-      } else {
-        setInfo(null)
-        const base = localStorage.getItem('ytpull.apiBase')?.replace(/\/+$/, '') || ''
-        const res = await fetch(`${base}/api/search?q=${encodeURIComponent(trimmed)}`, {
-          signal: controller.signal,
+      if (YT_REGEX.test(q)) {
+        const res = await fetch(`/api/info?url=${encodeURIComponent(q)}`)
+        const data = await res.json()
+        if (!res.ok) throw new Error(data.error || 'Could not fetch video info.')
+        setInfo({
+          ...data,
+          url: q,
+          platform: 'youtube',
         })
+      } else {
+        const res = await fetch(`/api/search?q=${encodeURIComponent(q)}`)
         const data = await res.json()
         if (!res.ok) throw new Error(data.error || 'Search failed.')
-        const list: SearchItem[] = data.results || []
-        setSearchResults(list)
-        if (list.length === 0) {
-          setError('No songs found. Try another name.')
-        } else {
-          window.setTimeout(() => {
-            resultRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
-          }, 120)
-        }
+        setResults(data.results || [])
       }
-    } catch (e) {
-      if ((e as Error).name === 'AbortError') return
-      setInfo(null)
-      setSearchResults([])
-      setError((e as Error).message || 'Could not reach the download server.')
+    } catch (e: unknown) {
+      showToast((e as Error)?.message || 'Something went wrong.', 'error')
     } finally {
       setLoading(false)
     }
-  }, [])
-
-  /* paste a link → video loads automatically */
-  useEffect(() => {
-    const id = parseYouTubeId(url)
-    if (!id) return
-    if (id === lastId.current) return
-    const timer = window.setTimeout(() => {
-      lastId.current = id
-      void runFetch(url)
-    }, 550)
-    return () => window.clearTimeout(timer)
-  }, [url, runFetch])
-
-  function handleSubmit() {
-    const id = parseYouTubeId(url)
-    if (id) lastId.current = id
-    void runFetch(url)
   }
 
-  function handlePickSong(songUrl: string) {
-    const id = parseYouTubeId(songUrl)
-    if (id) lastId.current = id
-    setUrl(songUrl)
-    void runFetch(songUrl)
+  // Auto-fetch instantly when a valid YouTube link is pasted or typed
+  useEffect(() => {
+    const trimmed = input.trim()
+    if (YT_REGEX.test(trimmed) && trimmed !== lastAutoFetched.current) {
+      lastAutoFetched.current = trimmed
+      const timer = setTimeout(() => handleFetch(trimmed), 250)
+      return () => clearTimeout(timer)
+    }
+  }, [input])
+
+  const handlePaste = async () => {
+    try {
+      const text = await navigator.clipboard.readText()
+      if (text) {
+        setInput(text)
+        if (YT_REGEX.test(text.trim())) {
+          lastAutoFetched.current = text.trim()
+          handleFetch(text.trim())
+        }
+      }
+    } catch {
+      showToast('Clipboard access blocked. Paste manually in the box.', 'error')
+    }
+  }
+
+  const selectSearchItem = (item: SearchItem) => {
+    setInput(item.url)
+    lastAutoFetched.current = item.url
+    setResults([])
+    handleFetch(item.url)
   }
 
   return (
-    <div className="relative min-h-screen overflow-x-hidden">
-      <Background />
-      <NavBar onOpenSettings={() => setShowSettings(true)} />
+    <div className="min-h-screen bg-[#0c081a] text-white selection:bg-purple-500 selection:text-white">
+      {/* Top Navbar */}
+      <header className="sticky top-0 z-30 border-b border-white/10 bg-[#0c081a]/80 backdrop-blur-xl">
+        <div className="mx-auto flex max-w-6xl items-center justify-between px-4 py-3.5 sm:px-6">
+          <div className="flex items-center gap-2.5">
+            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-purple-500 to-fuchsia-600 shadow-lg shadow-purple-600/30">
+              <Download className="h-5 w-5 text-white" />
+            </div>
+            <div className="leading-tight">
+              <p className="text-base font-bold tracking-tight">YTPull</p>
+              <p className="text-[10px] font-medium uppercase tracking-widest text-purple-300">
+                by Sahil Pathak
+              </p>
+            </div>
+          </div>
 
-      <main>
-        <Hero
-          url={url}
-          onUrlChange={setUrl}
-          onSubmit={handleSubmit}
-          loading={loading}
-          error={error}
-        />
-
-        <div ref={resultRef} className="scroll-mt-24">
-          {info && <ResultCard info={info} onToast={showToast} />}
-
-          {!info && searchResults.length > 0 && (
-            <section className="mx-auto max-w-4xl px-4 pb-12">
-              <div className="mb-4 flex items-center justify-between">
-                <h2 className="text-sm font-semibold uppercase tracking-wider text-zinc-400">
-                  Search Results ({searchResults.length}) — Tap a song to download
-                </h2>
-              </div>
-              <div className="grid gap-3 sm:grid-cols-2">
-                {searchResults.map(item => (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => handlePickSong(item.url)}
-                    className="group flex items-center gap-3 rounded-2xl border border-white/10 bg-white/[0.03] p-2.5 text-left transition hover:border-rose-500/50 hover:bg-white/[0.06]"
-                  >
-                    <div className="relative h-20 w-32 shrink-0 overflow-hidden rounded-xl bg-black">
-                      <img
-                        src={item.thumbnail}
-                        alt={item.title}
-                        loading="lazy"
-                        className="h-full w-full object-cover transition group-hover:scale-105"
-                      />
-                      {item.durationLabel && (
-                        <span className="absolute bottom-1 right-1 rounded bg-black/80 px-1.5 py-0.5 text-[11px] font-medium text-white">
-                          {item.durationLabel}
-                        </span>
-                      )}
-                    </div>
-                    <div className="min-w-0 flex-1">
-                      <p className="line-clamp-2 text-sm font-semibold text-white group-hover:text-rose-400">
-                        {item.title}
-                      </p>
-                      <p className="mt-1 truncate text-xs text-zinc-400">{item.author}</p>
-                      <span className="mt-1.5 inline-block text-[11px] font-medium text-rose-400">
-                        Select & Download →
-                      </span>
-                    </div>
-                  </button>
-                ))}
-              </div>
-            </section>
-          )}
+          <span className="inline-flex items-center gap-1.5 rounded-full border border-purple-400/30 bg-purple-500/10 px-3 py-1 text-xs font-medium text-purple-200">
+            <Sparkles className="h-3.5 w-3.5" />
+            Auto-Fetch Active
+          </span>
         </div>
+      </header>
 
-        <Features />
-        <Steps />
-        <Faq />
+      {/* Hero Section: Dark Purple-Neon + Sahil's Photo on the Side */}
+      <section className="relative overflow-hidden border-b border-white/10">
+        <div className="pointer-events-none absolute -left-24 -top-24 h-80 w-80 rounded-full bg-purple-600/30 blur-[120px]" />
+        <div className="pointer-events-none absolute -right-24 top-10 h-80 w-80 rounded-full bg-fuchsia-600/25 blur-[120px]" />
+
+        <div className="mx-auto grid max-w-6xl grid-cols-1 items-center gap-8 px-4 py-10 sm:px-6 md:grid-cols-12 md:py-14">
+          {/* Left: Clean SnapAny-style Downloader Box */}
+          <div className="md:col-span-7">
+            <p className="inline-flex items-center gap-2 rounded-full border border-white/15 bg-white/5 px-3 py-1 text-xs font-medium text-purple-200">
+              Fast • Free • No Ads
+            </p>
+            <h1 className="mt-4 text-3xl font-extrabold leading-tight tracking-tight sm:text-5xl">
+              YouTube Video &{' '}
+              <span className="bg-gradient-to-r from-purple-400 via-fuchsia-400 to-pink-400 bg-clip-text text-transparent">
+                Shorts Downloader
+              </span>
+            </h1>
+            <p className="mt-3 max-w-xl text-sm text-zinc-300 sm:text-base">
+              Paste any YouTube link — details fetch automatically. Download clean HD MP4 videos, Shorts, or MP3 audio right in your browser.
+            </p>
+
+            {/* SnapAny-style Tabs */}
+            <div className="mt-6 flex items-center gap-5 border-b border-white/10 text-sm font-medium">
+              <button
+                type="button"
+                onClick={() => setMode('video')}
+                className={`inline-flex items-center gap-1.5 border-b-2 pb-2.5 transition ${
+                  mode === 'video'
+                    ? 'border-purple-400 text-white'
+                    : 'border-transparent text-zinc-400 hover:text-zinc-200'
+                }`}
+              >
+                <Film className="h-4 w-4" />
+                Video
+              </button>
+              <button
+                type="button"
+                onClick={() => setMode('shorts')}
+                className={`inline-flex items-center gap-1.5 border-b-2 pb-2.5 transition ${
+                  mode === 'shorts'
+                    ? 'border-purple-400 text-white'
+                    : 'border-transparent text-zinc-400 hover:text-zinc-200'
+                }`}
+              >
+                <Smartphone className="h-4 w-4" />
+                Shorts
+              </button>
+              <button
+                type="button"
+                onClick={() => setMode('mp3')}
+                className={`inline-flex items-center gap-1.5 border-b-2 pb-2.5 transition ${
+                  mode === 'mp3'
+                    ? 'border-purple-400 text-white'
+                    : 'border-transparent text-zinc-400 hover:text-zinc-200'
+                }`}
+              >
+                <Music2 className="h-4 w-4" />
+                MP3 Audio
+              </button>
+            </div>
+
+            {/* Auto-fetch Input Bar */}
+            <div className="mt-4 flex flex-col gap-2.5 sm:flex-row">
+              <div className="relative flex-1">
+                <Search className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-purple-300" />
+                <input
+                  type="text"
+                  value={input}
+                  onChange={e => setInput(e.target.value)}
+                  onKeyDown={e => e.key === 'Enter' && handleFetch()}
+                  placeholder={
+                    mode === 'shorts'
+                      ? 'Paste YouTube Shorts link here...'
+                      : mode === 'mp3'
+                        ? 'Paste link or search song for MP3...'
+                        : 'Paste YouTube link or search song...'
+                  }
+                  className="w-full rounded-2xl border border-white/15 bg-white/[0.06] py-3.5 pl-10 pr-24 text-sm text-white placeholder-zinc-400 outline-none transition focus:border-purple-400 focus:bg-white/[0.09]"
+                />
+                <button
+                  type="button"
+                  onClick={handlePaste}
+                  className="absolute right-2 top-1/2 inline-flex -translate-y-1/2 items-center gap-1 rounded-xl border border-white/15 bg-white/10 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-white/20"
+                >
+                  <Clipboard className="h-3.5 w-3.5" />
+                  Paste
+                </button>
+              </div>
+
+              <button
+                type="button"
+                disabled={loading}
+                onClick={() => handleFetch()}
+                className="inline-flex items-center justify-center gap-2 rounded-2xl bg-gradient-to-r from-purple-600 to-fuchsia-600 px-6 py-3.5 text-sm font-semibold text-white shadow-lg shadow-purple-700/35 transition hover:brightness-110 disabled:opacity-60"
+              >
+                {loading ? (
+                  <>
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                    Fetching...
+                  </>
+                ) : (
+                  <>
+                    <Download className="h-4 w-4" />
+                    Download
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+
+          {/* Right: Sahil's Portrait Photo Card */}
+          <div className="flex justify-center md:col-span-5 md:justify-end">
+            <div className="relative w-64 overflow-hidden rounded-3xl border border-purple-400/35 bg-[#150f2b] p-2 shadow-2xl shadow-purple-900/50 sm:w-72">
+              <div className="relative aspect-[4/5] w-full overflow-hidden rounded-2xl bg-black">
+                <img
+                  src="/sahil.jpg"
+                  alt="Sahil Pathak"
+                  className="h-full w-full object-cover"
+                />
+                <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-[#0c081a] via-transparent to-transparent" />
+                <div className="absolute bottom-3 left-3 right-3">
+                  <p className="text-sm font-bold text-white">Sahil Pathak</p>
+                  <p className="text-[11px] text-purple-200">Creator of YTPull</p>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* Main Content Area */}
+      <main className="mx-auto max-w-4xl px-4 pb-16 pt-6 sm:px-6">
+        {/* Toast Message */}
+        {toast && (
+          <div
+            className={`mb-4 flex items-center gap-2 rounded-2xl border px-4 py-3 text-sm ${
+              toast.kind === 'error'
+                ? 'border-rose-500/40 bg-rose-500/15 text-rose-100'
+                : 'border-emerald-500/40 bg-emerald-500/15 text-emerald-100'
+            }`}
+          >
+            {toast.kind === 'error' ? (
+              <AlertCircle className="h-4 w-4 shrink-0" />
+            ) : (
+              <CheckCircle2 className="h-4 w-4 shrink-0" />
+            )}
+            <span>{toast.msg}</span>
+          </div>
+        )}
+
+        {/* Fetched Result Card */}
+        {info && <ResultCard info={info} onToast={showToast} />}
+
+        {/* Search Results Grid */}
+        {results.length > 0 && (
+          <div className="mt-6">
+            <h2 className="mb-3 text-sm font-semibold uppercase tracking-wider text-purple-300">
+              Search Results
+            </h2>
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              {results.map(item => (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => selectSearchItem(item)}
+                  className="flex items-center gap-3 rounded-2xl border border-white/10 bg-white/[0.04] p-2.5 text-left transition hover:border-purple-400/50 hover:bg-white/[0.08]"
+                >
+                  <img
+                    src={item.thumbnail}
+                    alt={item.title}
+                    className="h-16 w-28 shrink-0 rounded-xl object-cover"
+                  />
+                  <div className="min-w-0 flex-1">
+                    <p className="line-clamp-2 text-xs font-semibold text-white">
+                      {item.title}
+                    </p>
+                    <p className="mt-1 truncate text-[11px] text-zinc-400">
+                      {item.author} • {item.durationLabel}
+                    </p>
+                  </div>
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* 4-Step Guide (NoticeSound Style) */}
+        <section className="mt-12 rounded-3xl border border-white/10 bg-[#120c26]/80 p-6 sm:p-8">
+          <p className="text-xs font-semibold uppercase tracking-widest text-purple-400">
+            How it works
+          </p>
+          <h2 className="mt-1 text-2xl font-bold text-white">
+            Download in 4 simple steps
+          </h2>
+          <div className="mt-6 grid grid-cols-1 gap-4 sm:grid-cols-2">
+            {[
+              ['1', 'Copy any YouTube video or Shorts link'],
+              ['2', 'Paste it in the box — it auto-fetches instantly'],
+              ['3', 'Choose HD MP4 video or MP3 audio quality'],
+              ['4', 'Tap Download and save straight to your phone'],
+            ].map(([num, label]) => (
+              <div key={num} className="flex items-center gap-3">
+                <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-purple-400/40 bg-purple-500/15 text-sm font-bold text-purple-200">
+                  {num}
+                </span>
+                <p className="text-sm text-zinc-200">{label}</p>
+              </div>
+            ))}
+          </div>
+        </section>
       </main>
-
-      <Footer onOpenSettings={() => setShowSettings(true)} />
-
-      <SettingsModal
-        open={showSettings}
-        onClose={() => setShowSettings(false)}
-        onSaved={() => {
-          lastId.current = null
-          showToast('Server address saved', 'ok')
-        }}
-      />
-
-      <Toast toast={toast} />
     </div>
   )
 }
