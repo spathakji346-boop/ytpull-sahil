@@ -1,9 +1,9 @@
 /**
- * YTPull API — RapidAPI (YTStream) Strict Proxy + Direct Search Edition
- * ---------------------------------------------------------------------
- * - Removes 302 redirects to avoid googlevideo.com HTTP 403 pages
- * - Streams directly through Render with YouTube Referer/Origin headers
- * - Uses direct YouTube HTML parsing for /api/search
+ * YTPull API — New RapidAPI (get_m4a_download_link) + Direct Search Edition
+ * ------------------------------------------------------------------------
+ * - Uses youtube-mp3-audio-video-downloader.p.rapidapi.com CDN links
+ * - Avoids googlevideo.com HTTP 403 IP-lock errors
+ * - Keeps direct YouTube HTML parsing for /api/search
  *
  * Created by Sahil Pathak
  * GitHub: https://github.com/spathakji346-boop/ytpull-sahil
@@ -22,7 +22,7 @@ const DIST = path.join(__dirname, 'dist');
 
 const RAPIDAPI_KEY = (process.env.RAPIDAPI_KEY || '').trim();
 const RAPIDAPI_HOST = (
-  process.env.RAPIDAPI_HOST || 'ytstream-download-youtube-videos.p.rapidapi.com'
+  process.env.RAPIDAPI_HOST || 'youtube-mp3-audio-video-downloader.p.rapidapi.com'
 ).trim();
 const ALLOWED_ORIGIN = process.env.ALLOWED_ORIGIN || '*';
 
@@ -69,7 +69,7 @@ function normalisedUrl(raw) {
   return id ? `https://www.youtube.com/watch?v=${id}` : null;
 }
 
-async function fetchJson(url, options = {}, timeoutMs = 15000) {
+async function fetchJson(url, options = {}, timeoutMs = 20000) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -90,21 +90,43 @@ async function fetchJson(url, options = {}, timeoutMs = 15000) {
   }
 }
 
-async function ytstreamFetchInfo(id) {
+async function rapidApiGetDownload(id, type = 'audio') {
   if (!RAPIDAPI_KEY) {
     throw new Error('RAPIDAPI_KEY is missing in Render Environment Variables.');
   }
-  const apiUrl = `https://${RAPIDAPI_HOST}/dl?id=${encodeURIComponent(id)}`;
-  const data = await fetchJson(apiUrl, {
-    headers: {
-      'x-rapidapi-key': RAPIDAPI_KEY,
-      'x-rapidapi-host': RAPIDAPI_HOST,
-    },
-  });
-  if (!data || (data.status && data.status !== 'OK')) {
-    throw new Error(data?.msg || data?.error || 'YTStream could not fetch this video.');
+
+  // Confirmed endpoint from RapidAPI snippet: /get_m4a_download_link/{videoId}
+  const endpoints =
+    type === 'audio'
+      ? [`/get_m4a_download_link/${encodeURIComponent(id)}`]
+      : [
+          `/get_mp4_download_link/${encodeURIComponent(id)}`,
+          `/get_m4a_download_link/${encodeURIComponent(id)}`,
+        ];
+
+  let lastErr = null;
+  for (const ep of endpoints) {
+    try {
+      const apiUrl = `https://${RAPIDAPI_HOST}${ep}`;
+      const data = await fetchJson(apiUrl, {
+        headers: {
+          'x-rapidapi-key': RAPIDAPI_KEY,
+          'x-rapidapi-host': RAPIDAPI_HOST,
+        },
+      });
+      const fileUrl = data?.file || data?.reserved_file || data?.url || data?.link;
+      if (fileUrl) {
+        return {
+          url: fileUrl,
+          fallbackUrl: data?.reserved_file || null,
+          ext: fileUrl.includes('.mp4') ? 'mp4' : fileUrl.includes('.mp3') ? 'mp3' : 'm4a',
+        };
+      }
+    } catch (e) {
+      lastErr = e;
+    }
   }
-  return data;
+  throw lastErr || new Error('No download link returned by RapidAPI.');
 }
 
 function formatDuration(sec) {
@@ -125,7 +147,7 @@ app.get('/api/health', (_req, res) => {
   res.json({
     ok: true,
     service: 'ytpull-api',
-    engine: 'ytstream-strict-proxy',
+    engine: 'rapidapi-cdn-v2',
     hasKey: Boolean(RAPIDAPI_KEY),
     host: RAPIDAPI_HOST,
     uptime: process.uptime(),
@@ -204,35 +226,26 @@ app.get('/api/info', async (req, res) => {
   const id = parseVideoId(url);
 
   try {
-    const d = await ytstreamFetchInfo(id);
-    const heights = new Set();
-    for (const f of [...(d.formats || []), ...(d.adaptiveFormats || [])]) {
-      if (f.height) heights.add(Number(f.height));
-      else if (f.qualityLabel) {
-        const h = parseInt(f.qualityLabel, 10);
-        if (h) heights.add(h);
-      }
-    }
-    if (heights.size === 0) [720, 480, 360].forEach(h => heights.add(h));
+    const oembedUrl = `https://www.youtube.com/oembed?url=${encodeURIComponent(url)}&format=json`;
+    const meta = await fetchJson(oembedUrl);
 
     return res.json({
-      id: d.id || id,
-      title: d.title || 'YouTube Video',
-      author: d.channelTitle || '',
-      channelUrl: d.channelId ? `https://www.youtube.com/channel/${d.channelId}` : '',
-      duration: Number(d.lengthSeconds) || 0,
-      durationLabel: formatDuration(d.lengthSeconds),
-      views: Number(d.viewCount) || 0,
+      id,
+      title: meta.title || 'YouTube Video',
+      author: meta.author_name || '',
+      channelUrl: meta.author_url || '',
+      duration: 0,
+      durationLabel: formatDuration(0),
+      views: 0,
       likes: 0,
-      uploaded: d.publishDate || '',
+      uploaded: '',
       thumbnail:
-        (d.thumbnail && d.thumbnail[d.thumbnail.length - 1]?.url) ||
-        `https://i.ytimg.com/vi/${id}/maxresdefault.jpg`,
-      heights: [...heights].sort((a, b) => b - a),
-      isLive: Boolean(d.isLiveContent),
+        meta.thumbnail_url || `https://i.ytimg.com/vi/${id}/hqdefault.jpg`,
+      heights: [1080, 720, 480, 360],
+      isLive: false,
     });
   } catch (e) {
-    return res.status(502).json({ error: e.message });
+    return res.status(502).json({ error: e.message || 'Could not fetch video info.' });
   }
 });
 
@@ -242,7 +255,6 @@ app.get('/api/download', async (req, res) => {
 
   const id = parseVideoId(url);
   const type = req.query.type === 'audio' ? 'audio' : 'video';
-  const height = Math.min(Math.max(parseInt(req.query.height, 10) || 720, 144), 2160);
   const rawTitle =
     String(req.query.title || 'ytpull')
       .replace(/[\\/:*?"<>|]+/g, '')
@@ -250,59 +262,39 @@ app.get('/api/download', async (req, res) => {
       .slice(0, 80) || 'ytpull';
 
   try {
-    const d = await ytstreamFetchInfo(id);
-    const formats = d.formats || [];
-    const adaptive = d.adaptiveFormats || [];
+    const dl = await rapidApiGetDownload(id, type);
 
-    let chosen = null;
-    let ext = 'mp4';
-
-    if (type === 'audio') {
-      const audioList = adaptive
-        .filter(f => f.url && f.mimeType && f.mimeType.startsWith('audio/'))
-        .sort((a, b) => (Number(b.bitrate) || 0) - (Number(a.bitrate) || 0));
-      chosen = audioList[0];
-      ext = 'mp3';
-    } else {
-      const muxed = formats
-        .filter(f => f.url && f.mimeType && f.mimeType.includes('video/mp4'))
-        .sort((a, b) => (Number(b.height) || 0) - (Number(a.height) || 0));
-      chosen = muxed.find(f => (Number(f.height) || 0) <= height) || muxed[0];
-
-      if (!chosen) {
-        const vList = adaptive
-          .filter(f => f.url && f.mimeType && f.mimeType.includes('video/mp4'))
-          .sort((a, b) => (Number(b.height) || 0) - (Number(a.height) || 0));
-        chosen = vList.find(f => (Number(f.height) || 0) <= height) || vList[0];
-      }
-      ext = 'mp4';
-    }
-
-    if (!chosen || !chosen.url) {
-      return res.status(502).json({ error: 'No playable stream returned by YTStream.' });
-    }
-
-    // Strict proxy through Render (no 302 redirect to googlevideo.com)
-    const upstream = await fetch(chosen.url, {
+    // Try direct proxy of the CDN file first
+    let upstream = await fetch(dl.url, {
       headers: {
         'User-Agent':
           'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
-        Referer: 'https://www.youtube.com/',
-        Origin: 'https://www.youtube.com',
       },
     });
 
-    if (!upstream.ok) {
-      return res.status(502).json({
-        error: `YouTube ne is stream ko block kar diya (HTTP ${upstream.status}). Kisi dusri quality (360p/720p) ya Audio try karein.`,
+    if (!upstream.ok && dl.fallbackUrl) {
+      upstream = await fetch(dl.fallbackUrl, {
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
+        },
       });
     }
 
+    if (!upstream.ok) {
+      // CDN links are not IP-locked like googlevideo.com, so direct redirect works as fallback
+      return res.redirect(302, dl.fallbackUrl || dl.url);
+    }
+
     const contentType =
-      type === 'audio' ? 'audio/mpeg' : upstream.headers.get('content-type') || 'video/mp4';
+      dl.ext === 'mp4'
+        ? 'video/mp4'
+        : dl.ext === 'mp3'
+          ? 'audio/mpeg'
+          : upstream.headers.get('content-type') || 'audio/mp4';
 
     res.setHeader('Content-Type', contentType);
-    res.setHeader('Content-Disposition', `attachment; filename="${rawTitle}.${ext}"`);
+    res.setHeader('Content-Disposition', `attachment; filename="${rawTitle}.${dl.ext}"`);
 
     const len = upstream.headers.get('content-length');
     if (len) res.setHeader('Content-Length', len);
@@ -325,12 +317,12 @@ if (fs.existsSync(DIST)) {
       .type('html')
       .send(
         '<pre style="font:14px monospace;padding:24px;background:#08080b;color:#e8e8ee">' +
-          'YTPull API (Strict Proxy) is running.\n-Created by Sahil Pathak</pre>'
+          'YTPull API (RapidAPI CDN v2) is running.\n-Created by Sahil Pathak</pre>'
       );
   });
 }
 
 app.listen(PORT, () => {
-  console.log(`\n  YTPull (Strict Proxy) running on http://localhost:${PORT}`);
+  console.log(`\n  YTPull (RapidAPI CDN v2) running on http://localhost:${PORT}`);
   console.log(`  RapidAPI host: ${RAPIDAPI_HOST}  |  Key loaded: ${Boolean(RAPIDAPI_KEY)}\n`);
 });
