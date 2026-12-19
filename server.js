@@ -1,8 +1,8 @@
 /**
- * YTPull API — New RapidAPI (get_m4a_download_link) + Direct Search Edition
- * ------------------------------------------------------------------------
+ * YTPull API — New RapidAPI (90s Timeout Fix) + Direct Search Edition
+ * -------------------------------------------------------------------
+ * - Fixes "This operation was aborted" by increasing timeout to 90s
  * - Uses youtube-mp3-audio-video-downloader.p.rapidapi.com CDN links
- * - Avoids googlevideo.com HTTP 403 IP-lock errors
  * - Keeps direct YouTube HTML parsing for /api/search
  *
  * Created by Sahil Pathak
@@ -69,7 +69,8 @@ function normalisedUrl(raw) {
   return id ? `https://www.youtube.com/watch?v=${id}` : null;
 }
 
-async function fetchJson(url, options = {}, timeoutMs = 20000) {
+// Timeout increased to 90000ms (90 seconds) to prevent "This operation was aborted"
+async function fetchJson(url, options = {}, timeoutMs = 90000) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -95,7 +96,6 @@ async function rapidApiGetDownload(id, type = 'audio') {
     throw new Error('RAPIDAPI_KEY is missing in Render Environment Variables.');
   }
 
-  // Confirmed endpoint from RapidAPI snippet: /get_m4a_download_link/{videoId}
   const endpoints =
     type === 'audio'
       ? [`/get_m4a_download_link/${encodeURIComponent(id)}`]
@@ -108,12 +108,16 @@ async function rapidApiGetDownload(id, type = 'audio') {
   for (const ep of endpoints) {
     try {
       const apiUrl = `https://${RAPIDAPI_HOST}${ep}`;
-      const data = await fetchJson(apiUrl, {
-        headers: {
-          'x-rapidapi-key': RAPIDAPI_KEY,
-          'x-rapidapi-host': RAPIDAPI_HOST,
+      const data = await fetchJson(
+        apiUrl,
+        {
+          headers: {
+            'x-rapidapi-key': RAPIDAPI_KEY,
+            'x-rapidapi-host': RAPIDAPI_HOST,
+          },
         },
-      });
+        90000
+      );
       const fileUrl = data?.file || data?.reserved_file || data?.url || data?.link;
       if (fileUrl) {
         return {
@@ -147,7 +151,7 @@ app.get('/api/health', (_req, res) => {
   res.json({
     ok: true,
     service: 'ytpull-api',
-    engine: 'rapidapi-cdn-v2',
+    engine: 'rapidapi-cdn-v3-90s',
     hasKey: Boolean(RAPIDAPI_KEY),
     host: RAPIDAPI_HOST,
     uptime: process.uptime(),
@@ -161,7 +165,7 @@ app.get('/api/search', async (req, res) => {
   try {
     const searchUrl = `https://www.youtube.com/results?search_query=${encodeURIComponent(q)}`;
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 12000);
+    const timer = setTimeout(() => controller.abort(), 15000);
     const resp = await fetch(searchUrl, {
       signal: controller.signal,
       headers: {
@@ -227,7 +231,7 @@ app.get('/api/info', async (req, res) => {
 
   try {
     const oembedUrl = `https://www.youtube.com/oembed?url=${encodeURIComponent(url)}&format=json`;
-    const meta = await fetchJson(oembedUrl);
+    const meta = await fetchJson(oembedUrl, {}, 15000);
 
     return res.json({
       id,
@@ -264,7 +268,6 @@ app.get('/api/download', async (req, res) => {
   try {
     const dl = await rapidApiGetDownload(id, type);
 
-    // Try direct proxy of the CDN file first
     let upstream = await fetch(dl.url, {
       headers: {
         'User-Agent':
@@ -282,7 +285,6 @@ app.get('/api/download', async (req, res) => {
     }
 
     if (!upstream.ok) {
-      // CDN links are not IP-locked like googlevideo.com, so direct redirect works as fallback
       return res.redirect(302, dl.fallbackUrl || dl.url);
     }
 
@@ -317,12 +319,12 @@ if (fs.existsSync(DIST)) {
       .type('html')
       .send(
         '<pre style="font:14px monospace;padding:24px;background:#08080b;color:#e8e8ee">' +
-          'YTPull API (RapidAPI CDN v2) is running.\n-Created by Sahil Pathak</pre>'
+          'YTPull API (RapidAPI CDN v3 - 90s Timeout) is running.\n-Created by Sahil Pathak</pre>'
       );
   });
 }
 
 app.listen(PORT, () => {
-  console.log(`\n  YTPull (RapidAPI CDN v2) running on http://localhost:${PORT}`);
+  console.log(`\n  YTPull (RapidAPI CDN v3) running on http://localhost:${PORT}`);
   console.log(`  RapidAPI host: ${RAPIDAPI_HOST}  |  Key loaded: ${Boolean(RAPIDAPI_KEY)}\n`);
 });
