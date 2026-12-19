@@ -12,19 +12,24 @@ export interface VideoInfo {
 }
 
 interface ResultCardProps {
-  video: VideoInfo;
+  video?: VideoInfo;
+  info?: VideoInfo;
+  data?: VideoInfo;
   apiBase?: string;
+  [key: string]: any;
 }
 
 const AUDIO_BITRATES = [128, 192, 256, 320];
 const DEFAULT_HEIGHTS = [1080, 720, 480, 360];
 
-export function ResultCard({ video, apiBase = '' }: ResultCardProps) {
+export function ResultCard(props: ResultCardProps) {
+  const item: VideoInfo | undefined = props.video || props.info || props.data;
+  const apiBase = props.apiBase || '';
+
   const [mode, setMode] = useState<'video' | 'audio'>('video');
   const [selectedHeight, setSelectedHeight] = useState<number>(360);
   const [selectedBitrate, setSelectedBitrate] = useState<number>(128);
 
-  // Live download progress states
   const [isDownloading, setIsDownloading] = useState(false);
   const [progress, setProgress] = useState(0);
   const [downloadedMB, setDownloadedMB] = useState('0.00');
@@ -33,11 +38,16 @@ export function ResultCard({ video, apiBase = '' }: ResultCardProps) {
   const [statusText, setStatusText] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
 
-  const videoUrl = video.url || `https://www.youtube.com/watch?v=${video.id}`;
-  const availableHeights =
-    video.heights && video.heights.length > 0 ? video.heights : DEFAULT_HEIGHTS;
+  // Safety guard: prevents black screen crash if prop is missing
+  if (!item || !item.id) {
+    return null;
+  }
 
-  const cleanTitle = (video.title || 'ytpull')
+  const videoUrl = item.url || `https://www.youtube.com/watch?v=${item.id}`;
+  const availableHeights =
+    item.heights && item.heights.length > 0 ? item.heights : DEFAULT_HEIGHTS;
+
+  const cleanTitle = (item.title || 'ytpull')
     .replace(/[\\/:*?"<>|]+/g, '')
     .trim()
     .slice(0, 80) || 'ytpull';
@@ -89,7 +99,6 @@ export function ResultCard({ video, apiBase = '' }: ResultCardProps) {
         setTotalMB((totalBytes / (1024 * 1024)).toFixed(2));
       }
 
-      // Extract filename from server header if available
       let filename = `${cleanTitle}.${mode === 'video' ? 'mp4' : 'm4a'}`;
       const match = contentDisposition.match(/filename="([^"]+)"/i);
       if (match && match[1]) {
@@ -166,14 +175,13 @@ export function ResultCard({ video, apiBase = '' }: ResultCardProps) {
         boxShadow: '0 12px 32px rgba(0,0,0,0.4)',
       }}
     >
-      {/* Thumbnail */}
       <div style={{ position: 'relative', width: '100%', aspectRatio: '16/9', background: '#000' }}>
         <img
-          src={video.thumbnail}
-          alt={video.title}
+          src={item.thumbnail}
+          alt={item.title}
           style={{ width: '100%', height: '100%', objectFit: 'cover' }}
         />
-        {video.durationLabel && (
+        {item.durationLabel && (
           <span
             style={{
               position: 'absolute',
@@ -187,12 +195,11 @@ export function ResultCard({ video, apiBase = '' }: ResultCardProps) {
               fontWeight: 600,
             }}
           >
-            {video.durationLabel}
+            {item.durationLabel}
           </span>
         )}
       </div>
 
-      {/* Details */}
       <div style={{ padding: '16px' }}>
         <h3
           style={{
@@ -206,15 +213,14 @@ export function ResultCard({ video, apiBase = '' }: ResultCardProps) {
             overflow: 'hidden',
           }}
         >
-          {video.title}
+          {item.title}
         </h3>
-        {video.author && (
+        {item.author && (
           <p style={{ margin: '0 0 14px 0', fontSize: '13px', color: '#a0a0b2' }}>
-            {video.author}
+            {item.author}
           </p>
         )}
 
-        {/* Mode Toggle */}
         <div
           style={{
             display: 'flex',
@@ -267,7 +273,6 @@ export function ResultCard({ video, apiBase = '' }: ResultCardProps) {
           </button>
         </div>
 
-        {/* Quality Selector */}
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', marginBottom: '14px' }}>
           {mode === 'video'
             ? availableHeights.map((h) => (
@@ -312,7 +317,6 @@ export function ResultCard({ video, apiBase = '' }: ResultCardProps) {
               ))}
         </div>
 
-        {/* Download Button */}
         <button
           type="button"
           onClick={handleDownloadWithProgress}
@@ -338,7 +342,6 @@ export function ResultCard({ video, apiBase = '' }: ResultCardProps) {
               : `Download ${selectedBitrate} kbps MP3`}
         </button>
 
-        {/* Live Progress Bar */}
         {(isDownloading || progress === 100) && !errorMsg && (
           <div
             style={{
@@ -391,7 +394,6 @@ export function ResultCard({ video, apiBase = '' }: ResultCardProps) {
           </div>
         )}
 
-        {/* Error Box */}
         {errorMsg && (
           <div
             style={{
