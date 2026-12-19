@@ -1,8 +1,9 @@
 /**
- * YTPull API — RapidAPI (YTStream) Proxy + Direct Search Edition
- * ------------------------------------------------------------------------
- * - Fixes Render "HTTP 403 Access Denied" via server-side stream proxy
- * - Fixes YTStream missing "/search" endpoint via direct YouTube HTML parsing
+ * YTPull API — RapidAPI (YTStream) Strict Proxy + Direct Search Edition
+ * ---------------------------------------------------------------------
+ * - Removes 302 redirects to avoid googlevideo.com HTTP 403 pages
+ * - Streams directly through Render with YouTube Referer/Origin headers
+ * - Uses direct YouTube HTML parsing for /api/search
  *
  * Created by Sahil Pathak
  * GitHub: https://github.com/spathakji346-boop/ytpull-sahil
@@ -124,7 +125,7 @@ app.get('/api/health', (_req, res) => {
   res.json({
     ok: true,
     service: 'ytpull-api',
-    engine: 'ytstream-stream-proxy',
+    engine: 'ytstream-strict-proxy',
     hasKey: Boolean(RAPIDAPI_KEY),
     host: RAPIDAPI_HOST,
     uptime: process.uptime(),
@@ -281,7 +282,7 @@ app.get('/api/download', async (req, res) => {
       return res.status(502).json({ error: 'No playable stream returned by YTStream.' });
     }
 
-    // Proxy the stream through Render so googlevideo.com IP/Referer check passes
+    // Strict proxy through Render (no 302 redirect to googlevideo.com)
     const upstream = await fetch(chosen.url, {
       headers: {
         'User-Agent':
@@ -292,8 +293,9 @@ app.get('/api/download', async (req, res) => {
     });
 
     if (!upstream.ok) {
-      // Fallback: try direct redirect if upstream blocks server IP
-      return res.redirect(302, chosen.url);
+      return res.status(502).json({
+        error: `YouTube ne is stream ko block kar diya (HTTP ${upstream.status}). Kisi dusri quality (360p/720p) ya Audio try karein.`,
+      });
     }
 
     const contentType =
@@ -323,12 +325,12 @@ if (fs.existsSync(DIST)) {
       .type('html')
       .send(
         '<pre style="font:14px monospace;padding:24px;background:#08080b;color:#e8e8ee">' +
-          'YTPull API (Stream Proxy) is running.\n-Created by Sahil Pathak</pre>'
+          'YTPull API (Strict Proxy) is running.\n-Created by Sahil Pathak</pre>'
       );
   });
 }
 
 app.listen(PORT, () => {
-  console.log(`\n  YTPull (Stream Proxy) running on http://localhost:${PORT}`);
+  console.log(`\n  YTPull (Strict Proxy) running on http://localhost:${PORT}`);
   console.log(`  RapidAPI host: ${RAPIDAPI_HOST}  |  Key loaded: ${Boolean(RAPIDAPI_KEY)}\n`);
 });
