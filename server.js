@@ -1,8 +1,11 @@
 /**
- * YTPull API — RapidAPI (YTStream) Direct-Redirect Edition
- * ------------------------------------------------------------
- * Fixes Render "Stream HTTP 403" by redirecting downloads
- * directly to the user's phone/browser IP.
+ * YTPull API — RapidAPI (YTStream) Direct-Redirect + Direct Search Edition
+ * ------------------------------------------------------------------------
+ * - Fixes Render "Stream HTTP 403" via direct 302 redirect to user's browser
+ * - Fixes YTStream missing "/search" endpoint via direct YouTube HTML parsing
+ *
+ * Created by Sahil Pathak
+ * GitHub: https://github.com/spathakji346-boop/ytpull-sahil
  */
 
 import express from 'express';
@@ -16,14 +19,26 @@ const PORT = process.env.PORT || 8787;
 const DIST = path.join(__dirname, 'dist');
 
 const RAPIDAPI_KEY = (process.env.RAPIDAPI_KEY || '').trim();
-const RAPIDAPI_HOST = (process.env.RAPIDAPI_HOST || 'ytstream-download-youtube-videos.p.rapidapi.com').trim();
+const RAPIDAPI_HOST = (
+  process.env.RAPIDAPI_HOST || 'ytstream-download-youtube-videos.p.rapidapi.com'
+).trim();
 const ALLOWED_ORIGIN = process.env.ALLOWED_ORIGIN || '*';
 
 const app = express();
 app.use(cors({ origin: ALLOWED_ORIGIN }));
 app.use(express.json({ limit: '16kb' }));
 
-const YT_HOSTS = ['youtube.com', 'www.youtube.com', 'm.youtube.com', 'music.youtube.com', 'youtu.be'];
+/* ------------------------------------------------------------------ */
+/* helpers                                                            */
+/* ------------------------------------------------------------------ */
+
+const YT_HOSTS = [
+  'youtube.com',
+  'www.youtube.com',
+  'm.youtube.com',
+  'music.youtube.com',
+  'youtu.be',
+];
 
 function parseVideoId(raw) {
   if (!raw || typeof raw !== 'string') return null;
@@ -59,7 +74,11 @@ async function fetchJson(url, options = {}, timeoutMs = 15000) {
     const res = await fetch(url, { ...options, signal: controller.signal });
     const text = await res.text();
     let json = {};
-    try { json = JSON.parse(text); } catch { /* ignore */ }
+    try {
+      json = JSON.parse(text);
+    } catch {
+      /* ignore */
+    }
     if (!res.ok) {
       throw new Error(json.message || json.error || `HTTP ${res.status}`);
     }
@@ -114,32 +133,60 @@ app.get('/api/health', (_req, res) => {
 app.get('/api/search', async (req, res) => {
   const q = String(req.query.q || '').trim();
   if (!q) return res.status(400).json({ error: 'Enter a song or video name.' });
-  if (!RAPIDAPI_KEY) {
-    return res.status(500).json({ error: 'RAPIDAPI_KEY is missing in Render Environment.' });
-  }
 
   try {
-    const apiUrl = `https://${RAPIDAPI_HOST}/search?query=${encodeURIComponent(q)}`;
-    const data = await fetchJson(apiUrl, {
+    const searchUrl = `https://www.youtube.com/results?search_query=${encodeURIComponent(q)}`;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 12000);
+    const resp = await fetch(searchUrl, {
+      signal: controller.signal,
       headers: {
-        'x-rapidapi-key': RAPIDAPI_KEY,
-        'x-rapidapi-host': RAPIDAPI_HOST,
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
+        'Accept-Language': 'en-US,en;q=0.9',
       },
     });
-    const list = (data.data || data.items || [])
-      .filter(i => i.type === 'video' || i.videoId)
-      .slice(0, 8)
-      .map(i => ({
-        id: i.videoId,
-        title: i.title || 'Untitled',
-        author: i.channelTitle || i.author || '',
-        duration: 0,
-        durationLabel: i.lengthText || '0:00',
-        views: Number(i.viewCount) || 0,
-        thumbnail: (i.thumbnail && i.thumbnail[0]?.url) || `https://i.ytimg.com/vi/${i.videoId}/hqdefault.jpg`,
-        url: `https://www.youtube.com/watch?v=${i.videoId}`,
-      }));
-    return res.json({ results: list });
+    clearTimeout(timer);
+
+    const html = await resp.text();
+    const match = html.match(/var ytInitialData = ({.*?});<\/script>/s);
+    if (!match) {
+      return res.status(502).json({ error: 'Could not parse YouTube search results.' });
+    }
+
+    const data = JSON.parse(match[1]);
+    const contents =
+      data?.contents?.twoColumnSearchResultsRenderer?.primaryContents
+        ?.sectionListRenderer?.contents || [];
+
+    const results = [];
+    for (const section of contents) {
+      const items = section?.itemSectionRenderer?.contents || [];
+      for (const item of items) {
+        const v = item?.videoRenderer;
+        if (!v || !v.videoId) continue;
+        results.push({
+          id: v.videoId,
+          title: v.title?.runs?.map(r => r.text).join('') || 'Untitled',
+          author: v.ownerText?.runs?.[0]?.text || '',
+          duration: 0,
+          durationLabel: v.lengthText?.simpleText || '0:00',
+          views: 0,
+          thumbnail:
+            v.thumbnail?.thumbnails?.[v.thumbnail.thumbnails.length - 1]?.url ||
+            `https://i.ytimg.com/vi/${v.videoId}/hqdefault.jpg`,
+          url: `https://www.youtube.com/watch?v=${v.videoId}`,
+        });
+        if (results.length >= 8) break;
+      }
+      if (results.length >= 8) break;
+    }
+
+    if (results.length === 0) {
+      return res.status(404).json({ error: 'No songs found. Try pasting a YouTube link.' });
+    }
+
+    return res.json({ results });
   } catch (e) {
     return res.status(502).json({ error: `Search failed: ${e.message}` });
   }
@@ -148,7 +195,9 @@ app.get('/api/search', async (req, res) => {
 app.get('/api/info', async (req, res) => {
   const url = normalisedUrl(req.query.url);
   if (!url) {
-    return res.status(400).json({ error: 'That does not look like a YouTube link. Paste a full video URL.' });
+    return res
+      .status(400)
+      .json({ error: 'That does not look like a YouTube link. Paste a full video URL.' });
   }
   const id = parseVideoId(url);
 
