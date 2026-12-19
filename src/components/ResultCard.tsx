@@ -1,354 +1,413 @@
-import { useMemo, useRef, useState } from 'react'
-import { motion } from 'framer-motion'
-import {
-  Download,
-  Play,
-  Loader2,
-  Music2,
-  Film,
-  Clock,
-  Eye,
-  X,
-  CheckCircle2,
-  Gauge,
-  User,
-  ExternalLink,
-} from 'lucide-react'
-import type { VideoInfo } from '../lib/api'
-import { formatViews } from '../lib/api'
-import { prettyBytes, type Progress } from '../lib/download'
+import React, { useState } from 'react';
 
-type Props = {
-  info: VideoInfo
-  onToast: (msg: string, kind?: 'error' | 'ok') => void
+export interface VideoInfo {
+  id: string;
+  title: string;
+  author: string;
+  duration?: number;
+  durationLabel?: string;
+  thumbnail: string;
+  url?: string;
+  heights?: number[];
 }
 
-const QUALITY_LABEL: Record<number, string> = {
-  2160: '4K',
-  1440: '2K',
-  1080: 'Full HD',
-  720: 'HD',
-  480: 'SD',
+interface ResultCardProps {
+  video: VideoInfo;
+  apiBase?: string;
 }
 
-function qualityLabel(h: number) {
-  return QUALITY_LABEL[h] ? `${h}p · ${QUALITY_LABEL[h]}` : `${h}p`
-}
+const AUDIO_BITRATES = [128, 192, 256, 320];
+const DEFAULT_HEIGHTS = [1080, 720, 480, 360];
 
-export function ResultCard({ info, onToast }: Props) {
-  const [tab, setTab] = useState<'video' | 'audio'>('video')
-  const heights = useMemo(() => {
-    const clean = info.heights.filter(h => h >= 144 && h <= 2160)
-    return clean.length ? clean : [1080, 720, 480, 360]
-  }, [info.heights])
+export default function ResultCard({ video, apiBase = '' }: ResultCardProps) {
+  const [mode, setMode] = useState<'video' | 'audio'>('video');
+  const [selectedHeight, setSelectedHeight] = useState<number>(360);
+  const [selectedBitrate, setSelectedBitrate] = useState<number>(128);
 
-  const [height, setHeight] = useState<number>(() =>
-    heights.includes(1080) ? 1080 : heights[0]
-  )
-  const [bitrate, setBitrate] = useState<number>(128)
-  const [prog, setProg] = useState<Progress | null>(null)
-  const [showPlayer, setShowPlayer] = useState(false)
-  const abortRef = useRef<AbortController | null>(null)
+  // Live download progress states
+  const [isDownloading, setIsDownloading] = useState(false);
+  const [progress, setProgress] = useState(0);
+  const [downloadedMB, setDownloadedMB] = useState('0.00');
+  const [totalMB, setTotalMB] = useState('...');
+  const [speed, setSpeed] = useState('0.00');
+  const [statusText, setStatusText] = useState('');
+  const [errorMsg, setErrorMsg] = useState('');
 
-  const busy = prog !== null && prog.phase !== 'done'
+  const videoUrl = video.url || `https://www.youtube.com/watch?v=${video.id}`;
+  const availableHeights =
+    video.heights && video.heights.length > 0 ? video.heights : DEFAULT_HEIGHTS;
 
-  const startDownload = async () => {
-    if (busy) return
-    const ext = tab === 'audio' ? 'mp3' : 'mp4'
-    const base =
-      info.title.replace(/[\\/:*?"<>|]+/g, '').trim().slice(0, 80) || 'ytpull'
-    const filename = `${base}.${ext}`
+  const cleanTitle = (video.title || 'ytpull')
+    .replace(/[\\/:*?"<>|]+/g, '')
+    .trim()
+    .slice(0, 80) || 'ytpull';
+
+  async function handleDownloadWithProgress() {
+    if (isDownloading) return;
+
+    setIsDownloading(true);
+    setErrorMsg('');
+    setProgress(0);
+    setDownloadedMB('0.00');
+    setTotalMB('...');
+    setSpeed('0.00');
+    setStatusText('Preparing link...');
 
     const params = new URLSearchParams({
-      url: info.url || info.id,
-      type: tab,
-      height: String(height),
-      bitrate: String(bitrate),
-      title: info.title,
-    })
-    const url = `/api/download?${params.toString()}`
+      url: videoUrl,
+      type: mode,
+      title: cleanTitle,
+      proxy: '1',
+    });
+    if (mode === 'video') {
+      params.set('height', String(selectedHeight));
+    } else {
+      params.set('bitrate', String(selectedBitrate));
+    }
 
-    setProg({ phase: 'preparing', loaded: 0, total: null, speed: 0 })
+    const downloadUrl = `${apiBase}/api/download?${params.toString()}`;
 
-    // Direct browser navigation avoids CORS "Failed to fetch" on 302 redirects
-    window.location.href = url
-    onToast(`Starting ${filename}...`, 'ok')
+    try {
+      const res = await fetch(downloadUrl);
+      if (!res.ok) {
+        let serverErr = `Server error (${res.status})`;
+        try {
+          const errJson = await res.json();
+          if (errJson?.error) serverErr = errJson.error;
+        } catch {
+          /* ignore */
+        }
+        throw new Error(serverErr);
+      }
 
-    setTimeout(() => {
-      setProg({ phase: 'done', loaded: 0, total: null, speed: 0 })
-      setTimeout(() => setProg(null), 2500)
-    }, 1500)
+      const contentType = res.headers.get('content-type') || '';
+      const contentDisposition = res.headers.get('content-disposition') || '';
+      const contentLength = res.headers.get('content-length');
+      const totalBytes = contentLength ? parseInt(contentLength, 10) : 0;
+
+      if (totalBytes > 0) {
+        setTotalMB((totalBytes / (1024 * 1024)).toFixed(2));
+      }
+
+      // Extract filename from server header if available
+      let filename = `${cleanTitle}.${mode === 'video' ? 'mp4' : 'm4a'}`;
+      const match = contentDisposition.match(/filename="([^"]+)"/i);
+      if (match && match[1]) {
+        filename = match[1];
+      }
+
+      setStatusText('Downloading...');
+
+      const reader = res.body?.getReader();
+      if (!reader) {
+        throw new Error('Streaming is not supported in this browser.');
+      }
+
+      const chunks: Uint8Array[] = [];
+      let receivedBytes = 0;
+      const startTime = Date.now();
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          chunks.push(value);
+          receivedBytes += value.length;
+
+          const elapsedSec = Math.max((Date.now() - startTime) / 1000, 0.1);
+          const mbDone = receivedBytes / (1024 * 1024);
+          setDownloadedMB(mbDone.toFixed(2));
+          setSpeed((mbDone / elapsedSec).toFixed(2));
+
+          if (totalBytes > 0) {
+            setProgress(Math.min(100, Math.round((receivedBytes / totalBytes) * 100)));
+          }
+        }
+      }
+
+      const finalMime = contentType.includes('video')
+        ? 'video/mp4'
+        : contentType.includes('mpeg')
+          ? 'audio/mpeg'
+          : 'audio/mp4';
+
+      const blob = new Blob(chunks, { type: finalMime });
+      const blobUrl = URL.createObjectURL(blob);
+
+      const a = document.createElement('a');
+      a.href = blobUrl;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 5000);
+
+      setProgress(100);
+      setStatusText('Download complete!');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Download failed. Please try again.');
+      setStatusText('');
+    } finally {
+      setIsDownloading(false);
+    }
   }
-
-  const cancel = () => {
-    abortRef.current?.abort()
-    setProg(null)
-  }
-
-  const pct =
-    prog && prog.total && prog.total > 0
-      ? Math.min(100, Math.round((prog.loaded / prog.total) * 100))
-      : null
 
   return (
-    <motion.div
-      initial={{ opacity: 0, y: 18, scale: 0.985 }}
-      animate={{ opacity: 1, y: 0, scale: 1 }}
-      transition={{ duration: 0.45, ease: [0.22, 1, 0.36, 1] }}
-      className="mt-7 overflow-hidden rounded-3xl border border-white/10 bg-[#101017]/90 shadow-2xl shadow-black/60 backdrop-blur-xl"
+    <div
+      style={{
+        background: '#131318',
+        border: '1px solid #262632',
+        borderRadius: '18px',
+        overflow: 'hidden',
+        color: '#f4f4f8',
+        maxWidth: '460px',
+        margin: '0 auto',
+        boxShadow: '0 12px 32px rgba(0,0,0,0.4)',
+      }}
     >
-      {/* Thumbnail / Inline Player */}
-      <div className="relative aspect-video w-full overflow-hidden bg-black">
-        {showPlayer && info.platform === 'youtube' ? (
-          <iframe
-            className="h-full w-full"
-            src={`https://www.youtube.com/embed/${info.id}?autoplay=1`}
-            title={info.title}
-            allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
-            allowFullScreen
-          />
-        ) : (
-          <>
-            <img
-              src={info.thumbnail}
-              alt={info.title}
-              className="h-full w-full object-cover"
-              onError={e => {
-                ;(e.currentTarget as HTMLImageElement).src =
-                  info.platform === 'youtube'
-                    ? `https://i.ytimg.com/vi/${info.id}/hqdefault.jpg`
-                    : ''
-              }}
-            />
-            <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-[#101017] via-transparent to-black/25" />
-
-            <span className="absolute left-3.5 top-3.5 rounded-lg bg-black/75 px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider text-white/90 backdrop-blur">
-              {info.platform}
-            </span>
-
-            {info.platform === 'youtube' ? (
-              <button
-                type="button"
-                onClick={() => setShowPlayer(true)}
-                aria-label="Preview video"
-                className="group absolute inset-0 flex items-center justify-center"
-              >
-                <span className="flex h-16 w-16 items-center justify-center rounded-full bg-rose-500/95 text-white shadow-xl shadow-rose-600/40 ring-8 ring-white/10 transition group-hover:scale-110">
-                  <Play className="ml-0.5 h-7 w-7 fill-white" />
-                </span>
-              </button>
-            ) : (
-              <a
-                href={info.url}
-                target="_blank"
-                rel="noreferrer"
-                className="absolute right-3.5 top-3.5 inline-flex items-center gap-1 rounded-lg bg-black/75 px-2.5 py-1 text-xs font-medium text-white backdrop-blur hover:bg-black"
-              >
-                Open post <ExternalLink className="h-3 w-3" />
-              </a>
-            )}
-
-            <span className="absolute bottom-3.5 right-3.5 rounded-lg bg-black/80 px-2.5 py-1 font-mono text-xs font-medium text-white backdrop-blur">
-              {info.isLive ? 'LIVE' : info.durationLabel}
-            </span>
-          </>
+      {/* Thumbnail */}
+      <div style={{ position: 'relative', width: '100%', aspectRatio: '16/9', background: '#000' }}>
+        <img
+          src={video.thumbnail}
+          alt={video.title}
+          style={{ width: '100%', height: '100%', objectFit: 'cover' }}
+        />
+        {video.durationLabel && (
+          <span
+            style={{
+              position: 'absolute',
+              bottom: '8px',
+              right: '8px',
+              background: 'rgba(0,0,0,0.8)',
+              color: '#fff',
+              fontSize: '12px',
+              padding: '2px 8px',
+              borderRadius: '6px',
+              fontWeight: 600,
+            }}
+          >
+            {video.durationLabel}
+          </span>
         )}
       </div>
 
-      {/* Metadata + Controls */}
-      <div className="p-5 sm:p-6">
-        <h2 className="line-clamp-2 text-lg font-semibold leading-snug text-white sm:text-xl">
-          {info.title}
-        </h2>
+      {/* Details */}
+      <div style={{ padding: '16px' }}>
+        <h3
+          style={{
+            margin: '0 0 6px 0',
+            fontSize: '16px',
+            lineHeight: '1.35',
+            fontWeight: 700,
+            display: '-webkit-box',
+            WebkitLineClamp: 2,
+            WebkitBoxOrient: 'vertical',
+            overflow: 'hidden',
+          }}
+        >
+          {video.title}
+        </h3>
+        {video.author && (
+          <p style={{ margin: '0 0 14px 0', fontSize: '13px', color: '#a0a0b2' }}>
+            {video.author}
+          </p>
+        )}
 
-        <div className="mt-2.5 flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-zinc-400">
-          {info.channelUrl ? (
-            <a
-              href={info.channelUrl}
-              target="_blank"
-              rel="noreferrer"
-              className="inline-flex items-center gap-1.5 font-medium text-zinc-300 transition hover:text-white"
-            >
-              <User className="h-3.5 w-3.5 text-rose-400" />
-              {info.author}
-            </a>
-          ) : (
-            <span className="inline-flex items-center gap-1.5 font-medium text-zinc-300">
-              <User className="h-3.5 w-3.5 text-rose-400" />
-              {info.author}
-            </span>
-          )}
-          {info.views > 0 && (
-            <span className="inline-flex items-center gap-1">
-              <Eye className="h-3.5 w-3.5" />
-              {formatViews(info.views)}
-            </span>
-          )}
-          {info.duration > 0 && (
-            <span className="inline-flex items-center gap-1">
-              <Clock className="h-3.5 w-3.5" />
-              {info.durationLabel}
-            </span>
-          )}
-        </div>
-
-        {/* Format Tabs */}
-        <div className="mt-5 inline-flex rounded-xl border border-white/10 bg-white/[0.03] p-1">
+        {/* Mode Toggle */}
+        <div
+          style={{
+            display: 'flex',
+            gap: '8px',
+            background: '#1c1c24',
+            padding: '4px',
+            borderRadius: '10px',
+            marginBottom: '12px',
+          }}
+        >
           <button
             type="button"
-            onClick={() => setTab('video')}
-            className={`inline-flex items-center gap-2 rounded-lg px-4 py-2 text-xs font-semibold transition ${
-              tab === 'video'
-                ? 'bg-gradient-to-r from-rose-500 to-pink-600 text-white shadow'
-                : 'text-zinc-400 hover:text-white'
-            }`}
+            onClick={() => {
+              setMode('video');
+              setErrorMsg('');
+            }}
+            style={{
+              flex: 1,
+              padding: '8px',
+              borderRadius: '8px',
+              border: 'none',
+              cursor: 'pointer',
+              fontWeight: 600,
+              fontSize: '14px',
+              background: mode === 'video' ? '#ec4899' : 'transparent',
+              color: mode === 'video' ? '#fff' : '#a0a0b2',
+            }}
           >
-            <Film className="h-3.5 w-3.5" />
             Video
           </button>
           <button
             type="button"
-            onClick={() => setTab('audio')}
-            className={`inline-flex items-center gap-2 rounded-lg px-4 py-2 text-xs font-semibold transition ${
-              tab === 'audio'
-                ? 'bg-gradient-to-r from-rose-500 to-pink-600 text-white shadow'
-                : 'text-zinc-400 hover:text-white'
-            }`}
+            onClick={() => {
+              setMode('audio');
+              setErrorMsg('');
+            }}
+            style={{
+              flex: 1,
+              padding: '8px',
+              borderRadius: '8px',
+              border: 'none',
+              cursor: 'pointer',
+              fontWeight: 600,
+              fontSize: '14px',
+              background: mode === 'audio' ? '#ec4899' : 'transparent',
+              color: mode === 'audio' ? '#fff' : '#a0a0b2',
+            }}
           >
-            <Music2 className="h-3.5 w-3.5" />
             Audio
           </button>
         </div>
 
-        {/* Quality / Bitrate Pills */}
-        {tab === 'video' ? (
-          <div className="mt-4 flex flex-wrap gap-2">
-            {heights.map(h => {
-              const active = height === h
-              return (
+        {/* Quality Selector */}
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', marginBottom: '14px' }}>
+          {mode === 'video'
+            ? availableHeights.map((h) => (
                 <button
                   key={h}
                   type="button"
-                  onClick={() => setHeight(h)}
-                  className={`rounded-xl border px-3.5 py-2 text-xs font-medium transition ${
-                    active
-                      ? 'border-rose-500/70 bg-rose-500/15 text-white shadow-inner shadow-rose-500/10'
-                      : 'border-white/10 bg-white/[0.02] text-zinc-400 hover:border-white/20 hover:text-white'
-                  }`}
+                  onClick={() => setSelectedHeight(h)}
+                  style={{
+                    flex: '1 1 45%',
+                    padding: '8px 10px',
+                    borderRadius: '8px',
+                    cursor: 'pointer',
+                    fontSize: '13px',
+                    fontWeight: 600,
+                    background: selectedHeight === h ? 'rgba(236,72,153,0.18)' : '#1c1c24',
+                    color: selectedHeight === h ? '#f472b6' : '#c8c8d8',
+                    border: selectedHeight === h ? '1px solid #ec4899' : '1px solid #2b2b38',
+                  }}
                 >
-                  {qualityLabel(h)}
+                  {h}p {h >= 1080 ? '· Full HD' : h >= 720 ? '· HD' : h >= 480 ? '· SD' : ''}
                 </button>
-              )
-            })}
-          </div>
-        ) : (
-          <div className="mt-4 flex flex-wrap gap-2">
-            {[128, 192, 256, 320].map(b => {
-              const active = bitrate === b
-              return (
+              ))
+            : AUDIO_BITRATES.map((b) => (
                 <button
                   key={b}
                   type="button"
-                  onClick={() => setBitrate(b)}
-                  className={`rounded-xl border px-3.5 py-2 text-xs font-medium transition ${
-                    active
-                      ? 'border-rose-500/70 bg-rose-500/15 text-white shadow-inner shadow-rose-500/10'
-                      : 'border-white/10 bg-white/[0.02] text-zinc-400 hover:border-white/20 hover:text-white'
-                  }`}
+                  onClick={() => setSelectedBitrate(b)}
+                  style={{
+                    flex: '1 1 45%',
+                    padding: '8px 10px',
+                    borderRadius: '8px',
+                    cursor: 'pointer',
+                    fontSize: '13px',
+                    fontWeight: 600,
+                    background: selectedBitrate === b ? 'rgba(236,72,153,0.18)' : '#1c1c24',
+                    color: selectedBitrate === b ? '#f472b6' : '#c8c8d8',
+                    border: selectedBitrate === b ? '1px solid #ec4899' : '1px solid #2b2b38',
+                  }}
                 >
                   {b} kbps · MP3
                 </button>
-              )
-            })}
-          </div>
-        )}
-
-        {/* Live Progress */}
-        {prog && (
-          <div className="mt-5 rounded-2xl border border-white/10 bg-black/40 p-3.5">
-            <div className="flex items-center justify-between gap-2 text-xs">
-              <span className="inline-flex items-center gap-2 font-medium text-zinc-200">
-                {prog.phase === 'done' ? (
-                  <>
-                    <CheckCircle2 className="h-4 w-4 text-emerald-400" />
-                    Download started
-                  </>
-                ) : prog.phase === 'preparing' ? (
-                  <>
-                    <Loader2 className="h-4 w-4 animate-spin text-rose-400" />
-                    Starting direct download…
-                  </>
-                ) : (
-                  <>
-                    <Gauge className="h-4 w-4 text-rose-400" />
-                    {prettyBytes(prog.loaded)}
-                    {prog.total ? ` / ${prettyBytes(prog.total)}` : ''}
-                  </>
-                )}
-              </span>
-
-              <span className="font-mono text-[11px] text-zinc-400">
-                {prog.phase === 'downloading' && prog.speed > 0 && (
-                  <>{prettyBytes(prog.speed)}/s · </>
-                )}
-                {pct !== null ? `${pct}%` : ''}
-              </span>
-            </div>
-
-            <div className="mt-2.5 h-2 w-full overflow-hidden rounded-full bg-white/10">
-              {pct !== null ? (
-                <div
-                  className="h-full rounded-full bg-gradient-to-r from-rose-500 via-pink-500 to-violet-500 transition-all duration-150"
-                  style={{ width: `${pct}%` }}
-                />
-              ) : (
-                <div className="h-full w-1/3 animate-pulse rounded-full bg-gradient-to-r from-rose-500 to-pink-500" />
-              )}
-            </div>
-          </div>
-        )}
-
-        {/* Action Button */}
-        <div className="mt-5 flex items-center gap-2.5">
-          <button
-            type="button"
-            disabled={busy || info.isLive}
-            onClick={startDownload}
-            className="flex flex-1 items-center justify-center gap-2.5 rounded-2xl bg-gradient-to-r from-rose-500 via-pink-500 to-violet-600 px-6 py-3.5 text-sm font-semibold text-white shadow-lg shadow-rose-600/25 transition hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-50"
-          >
-            {busy ? (
-              <>
-                <Loader2 className="h-4 w-4 animate-spin" />
-                {prog?.phase === 'preparing' ? 'Starting…' : 'Downloading…'}
-              </>
-            ) : (
-              <>
-                <Download className="h-4 w-4" />
-                {info.isLive
-                  ? 'Live streams cannot be downloaded'
-                  : tab === 'video'
-                    ? `Download ${height}p MP4`
-                    : `Download ${bitrate} kbps MP3`}
-              </>
-            )}
-          </button>
-
-          {busy && (
-            <button
-              type="button"
-              onClick={cancel}
-              aria-label="Cancel download"
-              className="flex h-12 w-12 items-center justify-center rounded-2xl border border-white/10 bg-white/[0.04] text-zinc-300 transition hover:bg-white/10 hover:text-white"
-            >
-              <X className="h-4 w-4" />
-            </button>
-          )}
+              ))}
         </div>
 
-        <p className="mt-3 text-[11px] leading-relaxed text-zinc-500">
-          Direct download opens the media stream directly in your browser so it skips server blocks.
-        </p>
+        {/* Download Button */}
+        <button
+          type="button"
+          onClick={handleDownloadWithProgress}
+          disabled={isDownloading}
+          style={{
+            width: '100%',
+            padding: '13px 16px',
+            borderRadius: '12px',
+            border: 'none',
+            cursor: isDownloading ? 'not-allowed' : 'pointer',
+            fontSize: '15px',
+            fontWeight: 700,
+            color: '#fff',
+            background: isDownloading
+              ? '#4b5563'
+              : 'linear-gradient(90deg, #ec4899 0%, #8b5cf6 100%)',
+          }}
+        >
+          {isDownloading
+            ? `${statusText || 'Downloading...'} ${progress}%`
+            : mode === 'video'
+              ? `Download ${selectedHeight}p MP4`
+              : `Download ${selectedBitrate} kbps MP3`}
+        </button>
+
+        {/* Live Progress Bar */}
+        {(isDownloading || progress === 100) && !errorMsg && (
+          <div
+            style={{
+              marginTop: '12px',
+              padding: '10px 12px',
+              background: '#1c1c24',
+              borderRadius: '10px',
+              border: '1px solid #2b2b38',
+            }}
+          >
+            <div
+              style={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                fontSize: '12px',
+                color: '#e4e4ef',
+                marginBottom: '6px',
+                fontWeight: 600,
+              }}
+            >
+              <span>{progress}%</span>
+              <span>
+                {downloadedMB} MB / {totalMB} MB
+              </span>
+              <span>{speed} MB/s</span>
+            </div>
+            <div
+              style={{
+                width: '100%',
+                height: '6px',
+                background: '#2f2f3d',
+                borderRadius: '4px',
+                overflow: 'hidden',
+              }}
+            >
+              <div
+                style={{
+                  width: `${progress}%`,
+                  height: '100%',
+                  background: progress === 100 ? '#22c55e' : '#ec4899',
+                  transition: 'width 0.15s ease',
+                }}
+              />
+            </div>
+            {progress === 100 && (
+              <div style={{ marginTop: '6px', fontSize: '12px', color: '#4ade80', fontWeight: 600 }}>
+                Saved to your Downloads!
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Error Box */}
+        {errorMsg && (
+          <div
+            style={{
+              marginTop: '12px',
+              padding: '10px 12px',
+              background: 'rgba(239,68,68,0.12)',
+              border: '1px solid rgba(239,68,68,0.4)',
+              borderRadius: '10px',
+              color: '#fca5a5',
+              fontSize: '12px',
+            }}
+          >
+            {errorMsg}
+          </div>
+        )}
       </div>
-    </motion.div>
-  )
+    </div>
+  );
 }
