@@ -1,9 +1,9 @@
 /**
- * YTPull API — New RapidAPI (90s Timeout Fix) + Direct Search Edition
+ * YTPull API — Final Multi-Endpoint RapidAPI Fix
  * -------------------------------------------------------------------
- * - Fixes "This operation was aborted" by increasing timeout to 90s
- * - Uses youtube-mp3-audio-video-downloader.p.rapidapi.com CDN links
- * - Keeps direct YouTube HTML parsing for /api/search
+ * - Tries multiple video endpoints + video-info fallback automatically
+ * - 90s timeout to prevent "This operation was aborted"
+ * - Direct YouTube HTML search
  *
  * Created by Sahil Pathak
  * GitHub: https://github.com/spathakji346-boop/ytpull-sahil
@@ -69,7 +69,6 @@ function normalisedUrl(raw) {
   return id ? `https://www.youtube.com/watch?v=${id}` : null;
 }
 
-// Timeout increased to 90000ms (90 seconds) to prevent "This operation was aborted"
 async function fetchJson(url, options = {}, timeoutMs = 90000) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -91,46 +90,71 @@ async function fetchJson(url, options = {}, timeoutMs = 90000) {
   }
 }
 
-async function rapidApiGetDownload(id, type = 'audio') {
+async function rapidApiGetDownload(id, type = 'audio', height = 360) {
   if (!RAPIDAPI_KEY) {
     throw new Error('RAPIDAPI_KEY is missing in Render Environment Variables.');
   }
 
-  const endpoints =
-    type === 'audio'
-      ? [`/get_m4a_download_link/${encodeURIComponent(id)}`]
-      : [
-          `/get_mp4_download_link/${encodeURIComponent(id)}`,
-          `/get_m4a_download_link/${encodeURIComponent(id)}`,
-        ];
+  const headers = {
+    'x-rapidapi-key': RAPIDAPI_KEY,
+    'x-rapidapi-host': RAPIDAPI_HOST,
+  };
+
+  // AUDIO: confirmed working endpoint
+  if (type === 'audio') {
+    const apiUrl = `https://${RAPIDAPI_HOST}/get_m4a_download_link/${encodeURIComponent(id)}`;
+    const data = await fetchJson(apiUrl, { headers }, 90000);
+    const fileUrl = data?.file || data?.reserved_file || data?.url || data?.link;
+    if (fileUrl) {
+      return {
+        url: fileUrl,
+        fallbackUrl: data?.reserved_file || null,
+        ext: fileUrl.includes('.mp3') ? 'mp3' : 'm4a',
+      };
+    }
+    throw new Error('Audio link not found in RapidAPI response.');
+  }
+
+  // VIDEO: try all common endpoints on this host
+  const videoEndpoints = [
+    `/get_mp4_download_link/${encodeURIComponent(id)}`,
+    `/get_video_download_link/${encodeURIComponent(id)}`,
+    `/get-video-info/${encodeURIComponent(id)}`,
+  ];
 
   let lastErr = null;
-  for (const ep of endpoints) {
+  for (const ep of videoEndpoints) {
     try {
       const apiUrl = `https://${RAPIDAPI_HOST}${ep}`;
-      const data = await fetchJson(
-        apiUrl,
-        {
-          headers: {
-            'x-rapidapi-key': RAPIDAPI_KEY,
-            'x-rapidapi-host': RAPIDAPI_HOST,
-          },
-        },
-        90000
-      );
-      const fileUrl = data?.file || data?.reserved_file || data?.url || data?.link;
-      if (fileUrl) {
+      const data = await fetchJson(apiUrl, { headers }, 90000);
+
+      // Direct file link format
+      const directUrl = data?.file || data?.reserved_file || data?.url || data?.link;
+      if (directUrl && typeof directUrl === 'string' && directUrl.startsWith('http')) {
         return {
-          url: fileUrl,
+          url: directUrl,
           fallbackUrl: data?.reserved_file || null,
-          ext: fileUrl.includes('.mp4') ? 'mp4' : fileUrl.includes('.mp3') ? 'mp3' : 'm4a',
+          ext: 'mp4',
         };
+      }
+
+      // Formats array format (from get-video-info)
+      const list = [...(data?.formats || []), ...(data?.videos || []), ...(data?.adaptiveFormats || [])];
+      if (list.length > 0) {
+        const mp4s = list
+          .filter(f => f?.url && (!f.mimeType || f.mimeType.includes('mp4') || f.ext === 'mp4'))
+          .sort((a, b) => (Number(b.height) || 0) - (Number(a.height) || 0));
+        const chosen = mp4s.find(f => (Number(f.height) || 0) <= height) || mp4s[0];
+        if (chosen?.url) {
+          return { url: chosen.url, fallbackUrl: null, ext: 'mp4' };
+        }
       }
     } catch (e) {
       lastErr = e;
     }
   }
-  throw lastErr || new Error('No download link returned by RapidAPI.');
+
+  throw lastErr || new Error('Is video ka MP4 link nahi mil paya. Audio try karein.');
 }
 
 function formatDuration(sec) {
@@ -151,7 +175,7 @@ app.get('/api/health', (_req, res) => {
   res.json({
     ok: true,
     service: 'ytpull-api',
-    engine: 'rapidapi-cdn-v3-90s',
+    engine: 'rapidapi-cdn-v4-multi',
     hasKey: Boolean(RAPIDAPI_KEY),
     host: RAPIDAPI_HOST,
     uptime: process.uptime(),
@@ -259,6 +283,7 @@ app.get('/api/download', async (req, res) => {
 
   const id = parseVideoId(url);
   const type = req.query.type === 'audio' ? 'audio' : 'video';
+  const height = Math.min(Math.max(parseInt(req.query.height, 10) || 360, 144), 2160);
   const rawTitle =
     String(req.query.title || 'ytpull')
       .replace(/[\\/:*?"<>|]+/g, '')
@@ -266,7 +291,7 @@ app.get('/api/download', async (req, res) => {
       .slice(0, 80) || 'ytpull';
 
   try {
-    const dl = await rapidApiGetDownload(id, type);
+    const dl = await rapidApiGetDownload(id, type, height);
 
     let upstream = await fetch(dl.url, {
       headers: {
@@ -319,12 +344,12 @@ if (fs.existsSync(DIST)) {
       .type('html')
       .send(
         '<pre style="font:14px monospace;padding:24px;background:#08080b;color:#e8e8ee">' +
-          'YTPull API (RapidAPI CDN v3 - 90s Timeout) is running.\n-Created by Sahil Pathak</pre>'
+          'YTPull API (RapidAPI CDN v4) is running.\n-Created by Sahil Pathak</pre>'
       );
   });
 }
 
 app.listen(PORT, () => {
-  console.log(`\n  YTPull (RapidAPI CDN v3) running on http://localhost:${PORT}`);
+  console.log(`\n  YTPull (RapidAPI CDN v4) running on http://localhost:${PORT}`);
   console.log(`  RapidAPI host: ${RAPIDAPI_HOST}  |  Key loaded: ${Boolean(RAPIDAPI_KEY)}\n`);
 });
