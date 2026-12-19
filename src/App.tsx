@@ -9,7 +9,7 @@ import {
   Zap,
   AlertCircle,
   CheckCircle2,
-  Youtube,
+  Play,
 } from 'lucide-react'
 import { ResultCard } from './components/ResultCard'
 import type { VideoInfo } from './lib/api'
@@ -145,7 +145,7 @@ export default function App() {
         {/* Main Search / Paste Card */}
         <div className="mt-8 rounded-3xl border border-white/10 bg-[#151013]/85 p-3 shadow-2xl shadow-black/60 backdrop-blur-xl sm:p-4">
           <div className="relative flex items-center rounded-2xl border border-white/10 bg-[#0d090b]/90 px-3.5 py-3 focus-within:border-rose-500/60">
-            <Youtube className="mr-3 h-5 w-5 shrink-0 text-rose-500" />
+            <Play className="mr-3 h-5 w-5 shrink-0 fill-rose-500 text-rose-500" />
             <input
               type="text"
               value={input}
