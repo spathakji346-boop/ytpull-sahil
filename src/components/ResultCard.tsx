@@ -92,10 +92,10 @@ export function ResultCard({ info, onToast }: Props) {
 
   return (
     <motion.div
-      initial={{ opacity: 0, y: 18, scale: 0.985 }}
+      initial={{ opacity: 0, y: 22, scale: 0.97 }}
       animate={{ opacity: 1, y: 0, scale: 1 }}
-      transition={{ duration: 0.45, ease: [0.22, 1, 0.36, 1] }}
-      className="mt-7 overflow-hidden rounded-3xl border border-white/10 bg-[#101017]/90 shadow-2xl shadow-black/60 backdrop-blur-xl"
+      transition={{ duration: 0.5, ease: [0.22, 1, 0.36, 1] }}
+      className="liquid-card mt-7 overflow-hidden rounded-[2rem]"
     >
       {/* Thumbnail / Inline Player */}
       <div className="relative aspect-video w-full overflow-hidden bg-black">
@@ -112,7 +112,7 @@ export function ResultCard({ info, onToast }: Props) {
             <img
               src={info.thumbnail}
               alt={info.title}
-              className="h-full w-full object-cover"
+              className="h-full w-full object-cover transition duration-500 hover:scale-105"
               onError={e => {
                 ;(e.currentTarget as HTMLImageElement).src =
                   info.platform === 'youtube'
@@ -120,35 +120,37 @@ export function ResultCard({ info, onToast }: Props) {
                     : ''
               }}
             />
-            <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-[#101017] via-transparent to-black/25" />
+            <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-[#080812] via-transparent to-black/25" />
 
-            <span className="absolute left-3.5 top-3.5 rounded-lg bg-black/75 px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider text-white/90 backdrop-blur">
+            <span className="liquid-pill absolute left-3.5 top-3.5 rounded-full px-3 py-1 text-[10px] font-bold uppercase tracking-widest text-white">
               {info.platform}
             </span>
 
             {info.platform === 'youtube' ? (
-              <button
+              <motion.button
+                whileHover={{ scale: 1.12 }}
+                whileTap={{ scale: 0.94 }}
                 type="button"
                 onClick={() => setShowPlayer(true)}
                 aria-label="Preview video"
                 className="group absolute inset-0 flex items-center justify-center"
               >
-                <span className="flex h-16 w-16 items-center justify-center rounded-full bg-rose-500/95 text-white shadow-xl shadow-rose-600/40 ring-8 ring-white/10 transition group-hover:scale-110">
+                <span className="liquid-btn flex h-16 w-16 items-center justify-center rounded-full text-white">
                   <Play className="ml-0.5 h-7 w-7 fill-white" />
                 </span>
-              </button>
+              </motion.button>
             ) : (
               <a
                 href={info.url}
                 target="_blank"
                 rel="noreferrer"
-                className="absolute right-3.5 top-3.5 inline-flex items-center gap-1 rounded-lg bg-black/75 px-2.5 py-1 text-xs font-medium text-white backdrop-blur hover:bg-black"
+                className="liquid-pill absolute right-3.5 top-3.5 inline-flex items-center gap-1 rounded-full px-3 py-1 text-xs font-medium text-white"
               >
                 Open post <ExternalLink className="h-3 w-3" />
               </a>
             )}
 
-            <span className="absolute bottom-3.5 right-3.5 rounded-lg bg-black/80 px-2.5 py-1 font-mono text-xs font-medium text-white backdrop-blur">
+            <span className="liquid-pill absolute bottom-3.5 right-3.5 rounded-full px-3 py-1 font-mono text-xs font-medium text-white">
               {info.isLive ? 'LIVE' : info.durationLabel}
             </span>
           </>
@@ -161,19 +163,19 @@ export function ResultCard({ info, onToast }: Props) {
           {info.title}
         </h2>
 
-        <div className="mt-2.5 flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-zinc-400">
+        <div className="mt-2.5 flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-zinc-300/80">
           {info.channelUrl ? (
             <a
               href={info.channelUrl}
               target="_blank"
               rel="noreferrer"
-              className="inline-flex items-center gap-1.5 font-medium text-zinc-300 transition hover:text-white"
+              className="inline-flex items-center gap-1.5 font-medium text-zinc-200 transition hover:text-white"
             >
               <User className="h-3.5 w-3.5 text-rose-400" />
               {info.author}
             </a>
           ) : (
-            <span className="inline-flex items-center gap-1.5 font-medium text-zinc-300">
+            <span className="inline-flex items-center gap-1.5 font-medium text-zinc-200">
               <User className="h-3.5 w-3.5 text-rose-400" />
               {info.author}
             </span>
@@ -192,15 +194,13 @@ export function ResultCard({ info, onToast }: Props) {
           )}
         </div>
 
-        {/* Format Tabs */}
-        <div className="mt-5 inline-flex rounded-xl border border-white/10 bg-white/[0.03] p-1">
+        {/* Liquid Glass Format Tabs */}
+        <div className="liquid-pill mt-5 inline-flex rounded-2xl p-1">
           <button
             type="button"
             onClick={() => setTab('video')}
-            className={`inline-flex items-center gap-2 rounded-lg px-4 py-2 text-xs font-semibold transition ${
-              tab === 'video'
-                ? 'bg-gradient-to-r from-rose-500 to-pink-600 text-white shadow'
-                : 'text-zinc-400 hover:text-white'
+            className={`inline-flex items-center gap-2 rounded-xl px-4 py-2 text-xs font-semibold transition ${
+              tab === 'video' ? 'liquid-pill-active' : 'text-zinc-400 hover:text-white'
             }`}
           >
             <Film className="h-3.5 w-3.5" />
@@ -209,10 +209,8 @@ export function ResultCard({ info, onToast }: Props) {
           <button
             type="button"
             onClick={() => setTab('audio')}
-            className={`inline-flex items-center gap-2 rounded-lg px-4 py-2 text-xs font-semibold transition ${
-              tab === 'audio'
-                ? 'bg-gradient-to-r from-rose-500 to-pink-600 text-white shadow'
-                : 'text-zinc-400 hover:text-white'
+            className={`inline-flex items-center gap-2 rounded-xl px-4 py-2 text-xs font-semibold transition ${
+              tab === 'audio' ? 'liquid-pill-active' : 'text-zinc-400 hover:text-white'
             }`}
           >
             <Music2 className="h-3.5 w-3.5" />
@@ -220,24 +218,23 @@ export function ResultCard({ info, onToast }: Props) {
           </button>
         </div>
 
-        {/* Quality / Bitrate Pills */}
+        {/* Quality / Bitrate Liquid Pills */}
         {tab === 'video' ? (
           <div className="mt-4 flex flex-wrap gap-2">
             {heights.map(h => {
               const active = height === h
               return (
-                <button
+                <motion.button
+                  whileTap={{ scale: 0.94 }}
                   key={h}
                   type="button"
                   onClick={() => setHeight(h)}
-                  className={`rounded-xl border px-3.5 py-2 text-xs font-medium transition ${
-                    active
-                      ? 'border-rose-500/70 bg-rose-500/15 text-white shadow-inner shadow-rose-500/10'
-                      : 'border-white/10 bg-white/[0.02] text-zinc-400 hover:border-white/20 hover:text-white'
+                  className={`rounded-2xl px-3.5 py-2 text-xs font-medium ${
+                    active ? 'liquid-pill-active' : 'liquid-pill text-zinc-300'
                   }`}
                 >
                   {qualityLabel(h)}
-                </button>
+                </motion.button>
               )
             })}
           </div>
@@ -246,18 +243,17 @@ export function ResultCard({ info, onToast }: Props) {
             {[128, 192, 256, 320].map(b => {
               const active = bitrate === b
               return (
-                <button
+                <motion.button
+                  whileTap={{ scale: 0.94 }}
                   key={b}
                   type="button"
                   onClick={() => setBitrate(b)}
-                  className={`rounded-xl border px-3.5 py-2 text-xs font-medium transition ${
-                    active
-                      ? 'border-rose-500/70 bg-rose-500/15 text-white shadow-inner shadow-rose-500/10'
-                      : 'border-white/10 bg-white/[0.02] text-zinc-400 hover:border-white/20 hover:text-white'
+                  className={`rounded-2xl px-3.5 py-2 text-xs font-medium ${
+                    active ? 'liquid-pill-active' : 'liquid-pill text-zinc-300'
                   }`}
                 >
                   {b} kbps · MP3
-                </button>
+                </motion.button>
               )
             })}
           </div>
@@ -265,9 +261,9 @@ export function ResultCard({ info, onToast }: Props) {
 
         {/* Live Progress */}
         {prog && (
-          <div className="mt-5 rounded-2xl border border-white/10 bg-black/40 p-3.5">
+          <div className="liquid-pill mt-5 rounded-2xl p-3.5">
             <div className="flex items-center justify-between gap-2 text-xs">
-              <span className="inline-flex items-center gap-2 font-medium text-zinc-200">
+              <span className="inline-flex items-center gap-2 font-medium text-zinc-100">
                 {prog.phase === 'done' ? (
                   <>
                     <CheckCircle2 className="h-4 w-4 text-emerald-400" />
@@ -287,7 +283,7 @@ export function ResultCard({ info, onToast }: Props) {
                 )}
               </span>
 
-              <span className="font-mono text-[11px] text-zinc-400">
+              <span className="font-mono text-[11px] text-zinc-300">
                 {prog.phase === 'downloading' && prog.speed > 0 && (
                   <>{prettyBytes(prog.speed)}/s · </>
                 )}
@@ -298,23 +294,24 @@ export function ResultCard({ info, onToast }: Props) {
             <div className="mt-2.5 h-2 w-full overflow-hidden rounded-full bg-white/10">
               {pct !== null ? (
                 <div
-                  className="h-full rounded-full bg-gradient-to-r from-rose-500 via-pink-500 to-violet-500 transition-all duration-150"
+                  className="h-full rounded-full bg-gradient-to-r from-rose-500 via-purple-500 to-sky-400 transition-all duration-150"
                   style={{ width: `${pct}%` }}
                 />
               ) : (
-                <div className="h-full w-1/3 animate-pulse rounded-full bg-gradient-to-r from-rose-500 to-pink-500" />
+                <div className="h-full w-1/3 animate-pulse rounded-full bg-gradient-to-r from-rose-500 to-sky-400" />
               )}
             </div>
           </div>
         )}
 
-        {/* Action Button */}
+        {/* Liquid Glass Action Button */}
         <div className="mt-5 flex items-center gap-2.5">
-          <button
+          <motion.button
+            whileTap={{ scale: 0.97 }}
             type="button"
             disabled={busy || info.isLive}
             onClick={startDownload}
-            className="flex flex-1 items-center justify-center gap-2.5 rounded-2xl bg-gradient-to-r from-rose-500 via-pink-500 to-violet-600 px-6 py-3.5 text-sm font-semibold text-white shadow-lg shadow-rose-600/25 transition hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-50"
+            className="liquid-btn flex flex-1 items-center justify-center gap-2.5 rounded-2xl px-6 py-3.5 text-sm font-semibold text-white disabled:cursor-not-allowed disabled:opacity-50"
           >
             {busy ? (
               <>
@@ -331,22 +328,22 @@ export function ResultCard({ info, onToast }: Props) {
                     : `Download ${bitrate} kbps MP3`}
               </>
             )}
-          </button>
+          </motion.button>
 
           {busy && (
             <button
               type="button"
               onClick={cancel}
               aria-label="Cancel download"
-              className="flex h-12 w-12 items-center justify-center rounded-2xl border border-white/10 bg-white/[0.04] text-zinc-300 transition hover:bg-white/10 hover:text-white"
+              className="liquid-pill flex h-12 w-12 items-center justify-center rounded-2xl text-zinc-200 hover:text-white"
             >
               <X className="h-4 w-4" />
             </button>
           )}
         </div>
 
-        <p className="mt-3 text-[11px] leading-relaxed text-zinc-500">
-          Direct download opens the media stream directly in your browser so it skips server blocks.
+        <p className="mt-3 text-[11px] leading-relaxed text-zinc-400">
+          Direct stream mode — if the video opens in a player, tap ⋮ and choose Download.
         </p>
       </div>
     </motion.div>
