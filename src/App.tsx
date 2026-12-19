@@ -10,6 +10,7 @@ import {
   AlertCircle,
   CheckCircle2,
   Play,
+  Download,
 } from 'lucide-react'
 import { ResultCard } from './components/ResultCard'
 import type { VideoInfo } from './lib/api'
@@ -114,7 +115,7 @@ export default function App() {
   }
 
   return (
-    <div className="relative min-h-screen overflow-hidden bg-[#0c080b] text-white selection:bg-rose-500 selection:text-white">
+    <div className="relative flex min-h-screen flex-col overflow-hidden bg-[#0c080b] text-white selection:bg-rose-500 selection:text-white">
       {/* Subtle warm dark grid & glow like original */}
       <div className="pointer-events-none fixed inset-0 bg-[radial-gradient(circle_at_50%_0%,rgba(225,29,72,0.18),transparent_45%),radial-gradient(circle_at_80%_20%,rgba(249,115,22,0.10),transparent_40%)]" />
       <div
@@ -126,7 +127,26 @@ export default function App() {
         }}
       />
 
-      <main className="relative mx-auto max-w-2xl px-4 pb-20 pt-14 sm:px-6 sm:pt-20">
+      {/* Top Header with Sahil's Branding */}
+      <header className="relative z-10 border-b border-white/10 bg-[#0c080b]/70 backdrop-blur-xl">
+        <div className="mx-auto flex max-w-2xl items-center justify-between px-4 py-3.5 sm:px-6">
+          <div className="flex items-center gap-2.5">
+            <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-gradient-to-br from-rose-500 to-pink-600 shadow-lg shadow-rose-600/30">
+              <Download className="h-4 w-4 text-white" />
+            </div>
+            <div className="leading-tight">
+              <p className="text-sm font-bold tracking-tight text-white">YTPull</p>
+              <p className="text-[10px] font-medium text-rose-400">by Sahil Pathak</p>
+            </div>
+          </div>
+
+          <span className="rounded-full border border-white/10 bg-white/[0.04] px-3 py-1 text-[11px] font-medium text-zinc-300">
+            Free · No ads
+          </span>
+        </div>
+      </header>
+
+      <main className="relative mx-auto w-full max-w-2xl flex-1 px-4 pb-16 pt-12 sm:px-6 sm:pt-16">
         {/* Heading */}
         <div className="text-center">
           <h1 className="text-4xl font-extrabold leading-[1.1] tracking-tight text-white sm:text-6xl">
@@ -282,6 +302,11 @@ export default function App() {
           </div>
         )}
       </main>
+
+      {/* Footer with Sahil's Name */}
+      <footer className="relative z-10 border-t border-white/5 py-5 text-center text-xs text-zinc-500">
+        Created by <span className="font-semibold text-rose-400">Sahil Pathak</span> · YTPull
+      </footer>
     </div>
   )
 }
