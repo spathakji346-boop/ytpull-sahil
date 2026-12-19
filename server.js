@@ -1,7 +1,7 @@
 /**
- * YTPull API — RapidAPI (YTStream) Direct-Redirect + Direct Search Edition
+ * YTPull API — RapidAPI (YTStream) Proxy + Direct Search Edition
  * ------------------------------------------------------------------------
- * - Fixes Render "Stream HTTP 403" via direct 302 redirect to user's browser
+ * - Fixes Render "HTTP 403 Access Denied" via server-side stream proxy
  * - Fixes YTStream missing "/search" endpoint via direct YouTube HTML parsing
  *
  * Created by Sahil Pathak
@@ -12,6 +12,7 @@ import express from 'express';
 import cors from 'cors';
 import fs from 'node:fs';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -123,7 +124,7 @@ app.get('/api/health', (_req, res) => {
   res.json({
     ok: true,
     service: 'ytpull-api',
-    engine: 'ytstream-direct-redirect',
+    engine: 'ytstream-stream-proxy',
     hasKey: Boolean(RAPIDAPI_KEY),
     host: RAPIDAPI_HOST,
     uptime: process.uptime(),
@@ -241,46 +242,70 @@ app.get('/api/download', async (req, res) => {
   const id = parseVideoId(url);
   const type = req.query.type === 'audio' ? 'audio' : 'video';
   const height = Math.min(Math.max(parseInt(req.query.height, 10) || 720, 144), 2160);
+  const rawTitle =
+    String(req.query.title || 'ytpull')
+      .replace(/[\\/:*?"<>|]+/g, '')
+      .trim()
+      .slice(0, 80) || 'ytpull';
 
   try {
     const d = await ytstreamFetchInfo(id);
     const formats = d.formats || [];
     const adaptive = d.adaptiveFormats || [];
 
+    let chosen = null;
+    let ext = 'mp4';
+
     if (type === 'audio') {
       const audioList = adaptive
         .filter(f => f.url && f.mimeType && f.mimeType.startsWith('audio/'))
         .sort((a, b) => (Number(b.bitrate) || 0) - (Number(a.bitrate) || 0));
+      chosen = audioList[0];
+      ext = 'mp3';
+    } else {
+      const muxed = formats
+        .filter(f => f.url && f.mimeType && f.mimeType.includes('video/mp4'))
+        .sort((a, b) => (Number(b.height) || 0) - (Number(a.height) || 0));
+      chosen = muxed.find(f => (Number(f.height) || 0) <= height) || muxed[0];
 
-      const chosen = audioList[0];
-      if (!chosen || !chosen.url) {
-        return res.status(502).json({ error: 'No audio stream returned by YTStream.' });
+      if (!chosen) {
+        const vList = adaptive
+          .filter(f => f.url && f.mimeType && f.mimeType.includes('video/mp4'))
+          .sort((a, b) => (Number(b.height) || 0) - (Number(a.height) || 0));
+        chosen = vList.find(f => (Number(f.height) || 0) <= height) || vList[0];
       }
-      // Redirect directly to user's phone/browser IP (avoids Render 403 block)
+      ext = 'mp4';
+    }
+
+    if (!chosen || !chosen.url) {
+      return res.status(502).json({ error: 'No playable stream returned by YTStream.' });
+    }
+
+    // Proxy the stream through Render so googlevideo.com IP/Referer check passes
+    const upstream = await fetch(chosen.url, {
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
+        Referer: 'https://www.youtube.com/',
+        Origin: 'https://www.youtube.com',
+      },
+    });
+
+    if (!upstream.ok) {
+      // Fallback: try direct redirect if upstream blocks server IP
       return res.redirect(302, chosen.url);
     }
 
-    // Video download: prefer muxed MP4 <= requested height
-    const muxed = formats
-      .filter(f => f.url && f.mimeType && f.mimeType.includes('video/mp4'))
-      .sort((a, b) => (Number(b.height) || 0) - (Number(a.height) || 0));
+    const contentType =
+      type === 'audio' ? 'audio/mpeg' : upstream.headers.get('content-type') || 'video/mp4';
 
-    const exactOrLower = muxed.find(f => (Number(f.height) || 0) <= height) || muxed[0];
+    res.setHeader('Content-Type', contentType);
+    res.setHeader('Content-Disposition', `attachment; filename="${rawTitle}.${ext}"`);
 
-    if (exactOrLower && exactOrLower.url) {
-      return res.redirect(302, exactOrLower.url);
-    }
+    const len = upstream.headers.get('content-length');
+    if (len) res.setHeader('Content-Length', len);
 
-    const vList = adaptive
-      .filter(f => f.url && f.mimeType && f.mimeType.includes('video/mp4'))
-      .sort((a, b) => (Number(b.height) || 0) - (Number(a.height) || 0));
-    const fallbackV = vList.find(f => (Number(f.height) || 0) <= height) || vList[0];
-
-    if (fallbackV && fallbackV.url) {
-      return res.redirect(302, fallbackV.url);
-    }
-
-    return res.status(502).json({ error: 'No playable MP4 stream returned by YTStream.' });
+    Readable.fromWeb(upstream.body).pipe(res);
   } catch (e) {
     return res.status(502).json({ error: e.message || 'Download failed.' });
   }
@@ -298,12 +323,12 @@ if (fs.existsSync(DIST)) {
       .type('html')
       .send(
         '<pre style="font:14px monospace;padding:24px;background:#08080b;color:#e8e8ee">' +
-          'YTPull API (Direct Redirect) is running.\n-Created by Sahil Pathak</pre>'
+          'YTPull API (Stream Proxy) is running.\n-Created by Sahil Pathak</pre>'
       );
   });
 }
 
 app.listen(PORT, () => {
-  console.log(`\n  YTPull (Direct Redirect) running on http://localhost:${PORT}`);
+  console.log(`\n  YTPull (Stream Proxy) running on http://localhost:${PORT}`);
   console.log(`  RapidAPI host: ${RAPIDAPI_HOST}  |  Key loaded: ${Boolean(RAPIDAPI_KEY)}\n`);
 });
