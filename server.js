@@ -1,10 +1,10 @@
 /**
- * YTPull API — Turbo v7 (Parallel Race + In-Memory Cache + Direct Redirect)
- * -------------------------------------------------------------------------
- * - Eliminates 50s white-screen hang by racing Cobalt APIs with 6s timeout
- * - Uses in-memory cache (8 min) for instant repeat downloads
- * - Direct 302 redirect to CDN so downloads run at full device 5G speed
- * - Keeps strict MIME headers on proxied responses to avoid Android .bin
+ * YTPull API — Turbo v8 (MB/Percent Progress + Fast Stream + No White Screen)
+ * --------------------------------------------------------------------------
+ * - Streams media with Content-Length & Accept-Ranges so browser shows MB & %
+ * - Strict MIME headers (video/mp4, audio/mpeg, audio/mp4) + nosniff (no .bin)
+ * - Parallel Cobalt race (6s) for fast video + RapidAPI /get_m4a_download_link
+ * - In-memory cache (8 min) for instant repeat downloads
  *
  * Created by Sahil Pathak
  * GitHub: https://github.com/spathakji346-boop/ytpull-sahil
@@ -142,7 +142,6 @@ async function getAudioFromRapidApi(id) {
   };
 }
 
-// Races multiple Cobalt instances in parallel with a tight 6s timeout
 async function getVideoFromCobaltFast(ytUrl, height = 360) {
   const endpoints = [
     'https://api.cobalt.tools/',
@@ -203,7 +202,7 @@ app.get('/api/health', (_req, res) => {
   res.json({
     ok: true,
     service: 'ytpull-api',
-    engine: 'turbo-v7-parallel-redirect',
+    engine: 'turbo-v8-stream-progress',
     hasKey: Boolean(RAPIDAPI_KEY),
     host: RAPIDAPI_HOST,
     cacheSize: dlCache.size,
@@ -334,12 +333,7 @@ app.get('/api/download', async (req, res) => {
       setCached(cacheKey, dl);
     }
 
-    // Fast path: direct 302 redirect to CDN (full phone 5G speed, no Render bottleneck)
-    if (req.query.proxy !== '1' && dl.url) {
-      return res.redirect(302, dl.url);
-    }
-
-    // Optional proxy fallback with strict MIME headers to prevent Android .bin
+    // Stream through server so browser receives Content-Length (shows MB & %)
     let upstream = await fetch(dl.url, {
       headers: {
         'User-Agent':
@@ -367,6 +361,8 @@ app.get('/api/download', async (req, res) => {
     res.setHeader('Content-Type', contentType);
     res.setHeader('Content-Disposition', `attachment; filename="${rawTitle}.${finalExt}"`);
     res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Access-Control-Expose-Headers', 'Content-Length, Content-Disposition');
 
     const len = upstream.headers.get('content-length');
     if (len) res.setHeader('Content-Length', len);
@@ -389,12 +385,12 @@ if (fs.existsSync(DIST)) {
       .type('html')
       .send(
         '<pre style="font:14px monospace;padding:24px;background:#08080b;color:#e8e8ee">' +
-          'YTPull API (Turbo v7) is running.\n-Created by Sahil Pathak</pre>'
+          'YTPull API (Turbo v8 - Stream + Progress) is running.\n-Created by Sahil Pathak</pre>'
       );
   });
 }
 
 app.listen(PORT, () => {
-  console.log(`\n  YTPull (Turbo v7) running on http://localhost:${PORT}`);
+  console.log(`\n  YTPull (Turbo v8) running on http://localhost:${PORT}`);
   console.log(`  RapidAPI host: ${RAPIDAPI_HOST}  |  Key loaded: ${Boolean(RAPIDAPI_KEY)}\n`);
 });
