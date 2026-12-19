@@ -19,7 +19,7 @@ interface ResultCardProps {
 const AUDIO_BITRATES = [128, 192, 256, 320];
 const DEFAULT_HEIGHTS = [1080, 720, 480, 360];
 
-export default function ResultCard({ video, apiBase = '' }: ResultCardProps) {
+export function ResultCard({ video, apiBase = '' }: ResultCardProps) {
   const [mode, setMode] = useState<'video' | 'audio'>('video');
   const [selectedHeight, setSelectedHeight] = useState<number>(360);
   const [selectedBitrate, setSelectedBitrate] = useState<number>(128);
@@ -411,3 +411,5 @@ export default function ResultCard({ video, apiBase = '' }: ResultCardProps) {
     </div>
   );
 }
+
+export default ResultCard;
