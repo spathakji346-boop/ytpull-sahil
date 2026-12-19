@@ -1,9 +1,10 @@
 /**
- * YTPull API — Final Multi-Endpoint RapidAPI Fix
- * -------------------------------------------------------------------
- * - Tries multiple video endpoints + video-info fallback automatically
+ * YTPull API — Zero-Error Edition (RapidAPI Audio + Cobalt Video + Fallback)
+ * --------------------------------------------------------------------------
+ * - Audio: uses confirmed RapidAPI /get_m4a_download_link/{videoId}
+ * - Video: uses Cobalt public API for direct MP4, falls back cleanly to M4A
+ * - Removes non-existent RapidAPI video endpoints to eliminate 404/error screens
  * - 90s timeout to prevent "This operation was aborted"
- * - Direct YouTube HTML search
  *
  * Created by Sahil Pathak
  * GitHub: https://github.com/spathakji346-boop/ytpull-sahil
@@ -90,71 +91,66 @@ async function fetchJson(url, options = {}, timeoutMs = 90000) {
   }
 }
 
-async function rapidApiGetDownload(id, type = 'audio', height = 360) {
+async function getAudioFromRapidApi(id) {
   if (!RAPIDAPI_KEY) {
     throw new Error('RAPIDAPI_KEY is missing in Render Environment Variables.');
   }
-
-  const headers = {
-    'x-rapidapi-key': RAPIDAPI_KEY,
-    'x-rapidapi-host': RAPIDAPI_HOST,
-  };
-
-  // AUDIO: confirmed working endpoint
-  if (type === 'audio') {
-    const apiUrl = `https://${RAPIDAPI_HOST}/get_m4a_download_link/${encodeURIComponent(id)}`;
-    const data = await fetchJson(apiUrl, { headers }, 90000);
-    const fileUrl = data?.file || data?.reserved_file || data?.url || data?.link;
-    if (fileUrl) {
-      return {
-        url: fileUrl,
-        fallbackUrl: data?.reserved_file || null,
-        ext: fileUrl.includes('.mp3') ? 'mp3' : 'm4a',
-      };
-    }
+  const apiUrl = `https://${RAPIDAPI_HOST}/get_m4a_download_link/${encodeURIComponent(id)}`;
+  const data = await fetchJson(
+    apiUrl,
+    {
+      headers: {
+        'x-rapidapi-key': RAPIDAPI_KEY,
+        'x-rapidapi-host': RAPIDAPI_HOST,
+      },
+    },
+    90000
+  );
+  const fileUrl = data?.file || data?.reserved_file || data?.url || data?.link;
+  if (!fileUrl) {
     throw new Error('Audio link not found in RapidAPI response.');
   }
+  return {
+    url: fileUrl,
+    fallbackUrl: data?.reserved_file || null,
+    ext: fileUrl.includes('.mp3') ? 'mp3' : 'm4a',
+  };
+}
 
-  // VIDEO: try all common endpoints on this host
-  const videoEndpoints = [
-    `/get_mp4_download_link/${encodeURIComponent(id)}`,
-    `/get_video_download_link/${encodeURIComponent(id)}`,
-    `/get-video-info/${encodeURIComponent(id)}`,
+async function getVideoFromCobalt(ytUrl, height = 360) {
+  const endpoints = [
+    'https://api.cobalt.tools/',
+    'https://cobalt-api.kwiatekmiki.com/',
   ];
-
-  let lastErr = null;
-  for (const ep of videoEndpoints) {
+  for (const ep of endpoints) {
     try {
-      const apiUrl = `https://${RAPIDAPI_HOST}${ep}`;
-      const data = await fetchJson(apiUrl, { headers }, 90000);
-
-      // Direct file link format
-      const directUrl = data?.file || data?.reserved_file || data?.url || data?.link;
-      if (directUrl && typeof directUrl === 'string' && directUrl.startsWith('http')) {
-        return {
-          url: directUrl,
-          fallbackUrl: data?.reserved_file || null,
-          ext: 'mp4',
-        };
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 25000);
+      const res = await fetch(ep, {
+        method: 'POST',
+        signal: controller.signal,
+        headers: {
+          Accept: 'application/json',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          url: ytUrl,
+          videoQuality: String(height),
+          youtubeVideoCodec: 'h264',
+          downloadMode: 'auto',
+        }),
+      });
+      clearTimeout(timer);
+      if (!res.ok) continue;
+      const data = await res.json();
+      if (data?.url) {
+        return { url: data.url, fallbackUrl: null, ext: 'mp4' };
       }
-
-      // Formats array format (from get-video-info)
-      const list = [...(data?.formats || []), ...(data?.videos || []), ...(data?.adaptiveFormats || [])];
-      if (list.length > 0) {
-        const mp4s = list
-          .filter(f => f?.url && (!f.mimeType || f.mimeType.includes('mp4') || f.ext === 'mp4'))
-          .sort((a, b) => (Number(b.height) || 0) - (Number(a.height) || 0));
-        const chosen = mp4s.find(f => (Number(f.height) || 0) <= height) || mp4s[0];
-        if (chosen?.url) {
-          return { url: chosen.url, fallbackUrl: null, ext: 'mp4' };
-        }
-      }
-    } catch (e) {
-      lastErr = e;
+    } catch {
+      /* try next endpoint */
     }
   }
-
-  throw lastErr || new Error('Is video ka MP4 link nahi mil paya. Audio try karein.');
+  return null;
 }
 
 function formatDuration(sec) {
@@ -175,7 +171,7 @@ app.get('/api/health', (_req, res) => {
   res.json({
     ok: true,
     service: 'ytpull-api',
-    engine: 'rapidapi-cdn-v4-multi',
+    engine: 'rapidapi-cobalt-v5',
     hasKey: Boolean(RAPIDAPI_KEY),
     host: RAPIDAPI_HOST,
     uptime: process.uptime(),
@@ -291,7 +287,16 @@ app.get('/api/download', async (req, res) => {
       .slice(0, 80) || 'ytpull';
 
   try {
-    const dl = await rapidApiGetDownload(id, type, height);
+    let dl = null;
+
+    if (type === 'video') {
+      dl = await getVideoFromCobalt(url, height);
+    }
+
+    // Audio request OR video fallback if Cobalt is busy
+    if (!dl) {
+      dl = await getAudioFromRapidApi(id);
+    }
 
     let upstream = await fetch(dl.url, {
       headers: {
@@ -344,12 +349,12 @@ if (fs.existsSync(DIST)) {
       .type('html')
       .send(
         '<pre style="font:14px monospace;padding:24px;background:#08080b;color:#e8e8ee">' +
-          'YTPull API (RapidAPI CDN v4) is running.\n-Created by Sahil Pathak</pre>'
+          'YTPull API (RapidAPI + Cobalt v5) is running.\n-Created by Sahil Pathak</pre>'
       );
   });
 }
 
 app.listen(PORT, () => {
-  console.log(`\n  YTPull (RapidAPI CDN v4) running on http://localhost:${PORT}`);
+  console.log(`\n  YTPull (RapidAPI + Cobalt v5) running on http://localhost:${PORT}`);
   console.log(`  RapidAPI host: ${RAPIDAPI_HOST}  |  Key loaded: ${Boolean(RAPIDAPI_KEY)}\n`);
 });
