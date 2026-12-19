@@ -1,5 +1,5 @@
 /**
- * YTPull API — fast YouTube download backend
+ * YTPull API — RapidAPI (YTStream) powered YouTube downloader
  * ------------------------------------------------------------
  * Created by Sahil Pathak
  * GitHub: https://github.com/sahilpathak
@@ -18,16 +18,9 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = process.env.PORT || 8787;
 const DIST = path.join(__dirname, 'dist');
 
-/* ---- find yt-dlp: env var -> ./bin -> system PATH ---- */
-function resolveYtdlp() {
-  if (process.env.YTDLP_PATH) return process.env.YTDLP_PATH;
-  const local = path.join(__dirname, 'bin', process.platform === 'win32' ? 'yt-dlp.exe' : 'yt-dlp');
-  if (fs.existsSync(local)) return local;
-  return 'yt-dlp';
-}
-const YTDLP = resolveYtdlp();
+const RAPIDAPI_KEY = (process.env.RAPIDAPI_KEY || '').trim();
+const RAPIDAPI_HOST = (process.env.RAPIDAPI_HOST || 'ytstream-download-youtube-videos.p.rapidapi.com').trim();
 
-/* ---- ffmpeg is only needed for merging high resolutions / mp3 ---- */
 const HAS_FFMPEG = (() => {
   try {
     execFileSync(process.env.FFMPEG_PATH || 'ffmpeg', ['-version'], { stdio: 'ignore' });
@@ -39,55 +32,6 @@ const HAS_FFMPEG = (() => {
 
 const CACHE_DIR = process.env.CACHE_DIR || path.join(os.tmpdir(), 'ytpull-cache');
 fs.mkdirSync(CACHE_DIR, { recursive: true });
-
-/* Copy cookies.txt to writable /tmp if present */
-function resolveWritableCookies() {
-  const src = process.env.COOKIES_FILE || (fs.existsSync('/etc/secrets/cookies.txt') ? '/etc/secrets/cookies.txt' : '');
-  if (!src || !fs.existsSync(src)) return [];
-  try {
-    const dest = path.join(os.tmpdir(), 'ytpull-cookies.txt');
-    fs.copyFileSync(src, dest);
-    return ['--cookies', dest];
-  } catch {
-    return ['--cookies', src];
-  }
-}
-const COOKIE_ARGS = resolveWritableCookies();
-
-const PROXY_ARGS =
-  process.env.YTDLP_PROXY && process.env.YTDLP_PROXY.trim()
-    ? ['--proxy', process.env.YTDLP_PROXY.trim()]
-    : [];
-
-const BASE_ARGS = [
-  '--no-check-certificates',
-  '--force-ipv4',
-  '--js-runtimes', `node:${process.execPath}`,
-  ...PROXY_ARGS,
-  ...COOKIE_ARGS,
-];
-
-const PIPED_INSTANCES = [
-  'https://pipedapi.kavin.rocks',
-  'https://pipedapi.tokhmi.xyz',
-  'https://pipedapi.moomoo.me',
-  'https://api.piped.private.coffee',
-  'https://pipedapi.adminforge.de',
-];
-
-const INVIDIOUS_INSTANCES = [
-  'https://inv.nadeko.net',
-  'https://invidious.nerdvpn.de',
-  'https://yewtu.be',
-  'https://iv.ggtyler.dev',
-];
-
-const COBALT_INSTANCES = [
-  'https://api.cobalt.tools',
-  'https://cobalt-api.kwiatekmiki.com',
-  'https://cobalt-api.timelessnesses.me',
-  'https://co.eek.sh',
-];
 
 const CACHE_TTL_MS = 1000 * 60 * 60 * 2;
 const ALLOWED_ORIGIN = process.env.ALLOWED_ORIGIN || '*';
@@ -129,187 +73,41 @@ function normalisedUrl(raw) {
   return id ? `https://www.youtube.com/watch?v=${id}` : null;
 }
 
-async function fetchJson(url, options = {}, timeoutMs = 12000) {
+async function fetchJson(url, options = {}, timeoutMs = 15000) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const res = await fetch(url, {
       ...options,
       signal: controller.signal,
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
-        Accept: 'application/json',
-        ...(options.headers || {}),
-      },
     });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    return await res.json();
+    const text = await res.text();
+    let json = {};
+    try { json = JSON.parse(text); } catch { /* ignore */ }
+    if (!res.ok) {
+      throw new Error(json.message || json.error || `HTTP ${res.status}`);
+    }
+    return json;
   } finally {
     clearTimeout(timer);
   }
 }
 
-function spawnYtdlp(args, { timeoutMs = 30000 } = {}) {
-  return new Promise((resolve, reject) => {
-    const child = spawn(YTDLP, args, { stdio: ['ignore', 'pipe', 'pipe'] });
-    let out = '';
-    let err = '';
-    const timer = setTimeout(() => {
-      child.kill('SIGKILL');
-      reject(new Error('Timed out while talking to YouTube. Try again.'));
-    }, timeoutMs);
-
-    child.stdout.on('data', d => { out += d.toString(); });
-    child.stderr.on('data', d => { err += d.toString(); });
-    child.on('error', e => { clearTimeout(timer); reject(e); });
-    child.on('close', code => {
-      clearTimeout(timer);
-      if (code === 0) return resolve(out);
-      reject(new Error(err.trim().split('\n').slice(-3).join(' ') || `yt-dlp exited with ${code}`));
-    });
+async function ytstreamFetchInfo(id) {
+  if (!RAPIDAPI_KEY) {
+    throw new Error('RAPIDAPI_KEY is missing in Render Environment Variables.');
+  }
+  const apiUrl = `https://${RAPIDAPI_HOST}/dl?id=${encodeURIComponent(id)}`;
+  const data = await fetchJson(apiUrl, {
+    headers: {
+      'x-rapidapi-key': RAPIDAPI_KEY,
+      'x-rapidapi-host': RAPIDAPI_HOST,
+    },
   });
-}
-
-async function runYtdlp(args, opts = {}) {
-  const full = [...BASE_ARGS, ...args];
-  try {
-    return await spawnYtdlp(
-      ['--extractor-args', 'youtube:player_client=tv_embedded,mediaconnect', ...full],
-      opts
-    );
-  } catch (e) {
-    if (/Sign in to confirm|not a bot|player response/i.test(e.message)) {
-      return spawnYtdlp(
-        ['--extractor-args', 'youtube:player_client=android,web_safari', ...full],
-        opts
-      );
-    }
-    throw e;
+  if (!data || (data.status && data.status !== 'OK')) {
+    throw new Error(data?.msg || data?.error || 'YTStream could not fetch this video.');
   }
-}
-
-/* ------------------------------------------------------------------ */
-/* Piped / Invidious / Cobalt API fallbacks (bypass datacenter IP blocks) */
-/* ------------------------------------------------------------------ */
-
-async function searchFallback(q) {
-  for (const base of PIPED_INSTANCES) {
-    try {
-      const data = await fetchJson(`${base}/search?q=${encodeURIComponent(q)}&filter=videos`, {}, 9000);
-      const items = (data.items || []).filter(i => i.url && i.url.includes('v='));
-      if (items.length > 0) {
-        return items.slice(0, 8).map(i => {
-          const id = parseVideoId(`https://youtube.com${i.url}`) || '';
-          return {
-            id,
-            title: i.title || 'Untitled',
-            author: i.uploaderName || '',
-            duration: i.duration || 0,
-            durationLabel: formatDuration(i.duration || 0),
-            views: i.views || 0,
-            thumbnail: i.thumbnail || `https://i.ytimg.com/vi/${id}/hqdefault.jpg`,
-            url: `https://www.youtube.com/watch?v=${id}`,
-          };
-        }).filter(x => x.id);
-      }
-    } catch { /* try next */ }
-  }
-
-  for (const base of INVIDIOUS_INSTANCES) {
-    try {
-      const data = await fetchJson(`${base}/api/v1/search?q=${encodeURIComponent(q)}&type=video`, {}, 9000);
-      if (Array.isArray(data) && data.length > 0) {
-        return data.slice(0, 8).map(i => ({
-          id: i.videoId,
-          title: i.title || 'Untitled',
-          author: i.author || '',
-          duration: i.lengthSeconds || 0,
-          durationLabel: formatDuration(i.lengthSeconds || 0),
-          views: i.viewCount || 0,
-          thumbnail: `https://i.ytimg.com/vi/${i.videoId}/hqdefault.jpg`,
-          url: `https://www.youtube.com/watch?v=${i.videoId}`,
-        })).filter(x => x.id);
-      }
-    } catch { /* try next */ }
-  }
-
-  throw new Error('Search service is temporarily busy. Paste a direct YouTube link instead.');
-}
-
-async function getInfoFallback(id) {
-  for (const base of PIPED_INSTANCES) {
-    try {
-      const d = await fetchJson(`${base}/streams/${id}`, {}, 10000);
-      if (d && d.title) {
-        const heights = new Set();
-        for (const s of d.videoStreams || []) {
-          if (s.height) heights.add(Number(s.height));
-        }
-        if (heights.size === 0) [1080, 720, 480, 360].forEach(h => heights.add(h));
-        return {
-          id,
-          title: d.title,
-          author: d.uploader || '',
-          channelUrl: d.uploaderUrl ? `https://www.youtube.com${d.uploaderUrl}` : '',
-          duration: d.duration || 0,
-          durationLabel: formatDuration(d.duration || 0),
-          views: d.views || 0,
-          likes: d.likes || 0,
-          uploaded: d.uploadDate || '',
-          thumbnail: d.thumbnailUrl || `https://i.ytimg.com/vi/${id}/maxresdefault.jpg`,
-          heights: [...heights].sort((a, b) => b - a),
-          isLive: !!d.livestream,
-        };
-      }
-    } catch { /* try next */ }
-  }
-
-  for (const base of INVIDIOUS_INSTANCES) {
-    try {
-      const d = await fetchJson(`${base}/api/v1/videos/${id}`, {}, 10000);
-      if (d && d.title) {
-        const heights = new Set();
-        for (const s of [...(d.adaptiveFormats || []), ...(d.formatStreams || [])]) {
-          if (s.resolution) {
-            const h = parseInt(s.resolution, 10);
-            if (h) heights.add(h);
-          }
-        }
-        if (heights.size === 0) [1080, 720, 480, 360].forEach(h => heights.add(h));
-        return {
-          id,
-          title: d.title,
-          author: d.author || '',
-          channelUrl: d.authorUrl ? `https://www.youtube.com${d.authorUrl}` : '',
-          duration: d.lengthSeconds || 0,
-          durationLabel: formatDuration(d.lengthSeconds || 0),
-          views: d.viewCount || 0,
-          likes: d.likeCount || 0,
-          uploaded: d.publishedText || '',
-          thumbnail: `https://i.ytimg.com/vi/${id}/maxresdefault.jpg`,
-          heights: [...heights].sort((a, b) => b - a),
-          isLive: !!d.liveNow,
-        };
-      }
-    } catch { /* try next */ }
-  }
-
-  // Last-resort oEmbed fallback so title/thumbnail always load
-  const oe = await fetchJson(`https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v=${id}&format=json`, {}, 8000);
-  return {
-    id,
-    title: oe.title || 'YouTube Video',
-    author: oe.author_name || '',
-    channelUrl: oe.author_url || '',
-    duration: 0,
-    durationLabel: '0:00',
-    views: 0,
-    likes: 0,
-    uploaded: '',
-    thumbnail: oe.thumbnail_url || `https://i.ytimg.com/vi/${id}/hqdefault.jpg`,
-    heights: [1080, 720, 480, 360],
-    isLive: false,
-  };
+  return data;
 }
 
 async function downloadStreamToFile(streamUrl, outPath) {
@@ -318,6 +116,7 @@ async function downloadStreamToFile(streamUrl, outPath) {
   try {
     const res = await fetch(streamUrl, {
       signal: controller.signal,
+      redirect: 'follow',
       headers: {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
       },
@@ -335,8 +134,8 @@ async function downloadStreamToFile(streamUrl, outPath) {
       fileStream.on('error', reject);
       fileStream.end();
     });
-    if (!fs.existsSync(outPath) || fs.statSync(outPath).size === 0) {
-      throw new Error('Empty downloaded file');
+    if (!fs.existsSync(outPath) || fs.statSync(outPath).size < 1024) {
+      throw new Error('Downloaded file was empty.');
     }
   } finally {
     clearTimeout(timer);
@@ -349,178 +148,6 @@ function runFfmpeg(args) {
     child.on('error', reject);
     child.on('close', code => (code === 0 ? resolve() : reject(new Error(`ffmpeg failed (${code})`))));
   });
-}
-
-async function downloadViaFallback(id, { type, height, bitrate }, target, key) {
-  const url = `https://www.youtube.com/watch?v=${id}`;
-
-  // 1) Try Cobalt API instances first (gives ready MP3 or MP4 directly)
-  for (const base of COBALT_INSTANCES) {
-    try {
-      const payload =
-        type === 'audio'
-          ? { url, downloadMode: 'audio', audioFormat: 'mp3', audioBitrate: String(bitrate || 192) }
-          : { url, downloadMode: 'auto', videoQuality: String(height || 720) };
-
-      const data = await fetchJson(
-        `${base}/`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-          body: JSON.stringify(payload),
-        },
-        15000
-      );
-
-      if (data && data.url) {
-        await downloadStreamToFile(data.url, target);
-        return target;
-      }
-    } catch { /* try next cobalt instance */ }
-  }
-
-  // 2) Try Piped streams + ffmpeg merge/convert
-  for (const base of PIPED_INSTANCES) {
-    try {
-      const d = await fetchJson(`${base}/streams/${id}`, {}, 12000);
-      const audioStreams = (d.audioStreams || []).filter(s => s.url).sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
-      if (audioStreams.length === 0) continue;
-
-      if (type === 'audio') {
-        const rawAudio = path.join(CACHE_DIR, `${key}_raw_a.m4a`);
-        await downloadStreamToFile(audioStreams[0].url, rawAudio);
-        if (HAS_FFMPEG) {
-          const abr = Math.min(Math.max(parseInt(bitrate, 10) || 192, 48), 320);
-          await runFfmpeg(['-i', rawAudio, '-vn', '-b:a', `${abr}k`, target]);
-          fs.rmSync(rawAudio, { force: true });
-        } else {
-          fs.renameSync(rawAudio, target);
-        }
-        return target;
-      }
-
-      const maxH = Math.min(Math.max(parseInt(height, 10) || 720, 144), 2160);
-      const videoStreams = (d.videoStreams || [])
-        .filter(s => s.url && (s.height || 0) <= maxH)
-        .sort((a, b) => (b.height || 0) - (a.height || 0));
-
-      if (videoStreams.length > 0) {
-        const picked = videoStreams[0];
-        if (!picked.videoOnly) {
-          await downloadStreamToFile(picked.url, target);
-          return target;
-        }
-        if (HAS_FFMPEG) {
-          const rawV = path.join(CACHE_DIR, `${key}_raw_v.mp4`);
-          const rawA = path.join(CACHE_DIR, `${key}_raw_a.m4a`);
-          await Promise.all([
-            downloadStreamToFile(picked.url, rawV),
-            downloadStreamToFile(audioStreams[0].url, rawA),
-          ]);
-          await runFfmpeg(['-i', rawV, '-i', rawA, '-c', 'copy', target]);
-          fs.rmSync(rawV, { force: true });
-          fs.rmSync(rawA, { force: true });
-          return target;
-        }
-      }
-    } catch { /* try next piped instance */ }
-  }
-
-  throw new Error('Could not fetch media streams right now. Please try another quality or retry.');
-}
-
-const inflight = new Map();
-
-function buildJob({ type, height, bitrate }) {
-  if (type === 'audio') {
-    const abr = Math.min(Math.max(parseInt(bitrate, 10) || 192, 48), 320);
-    if (!HAS_FFMPEG) {
-      return { ext: 'm4a', args: ['-f', 'ba[ext=m4a]/ba/b'] };
-    }
-    return {
-      ext: 'mp3',
-      args: ['-f', 'ba/b', '-x', '--audio-format', 'mp3', '--audio-quality', `${abr}k`],
-    };
-  }
-
-  let h = Math.min(Math.max(parseInt(height, 10) || 720, 144), 2160);
-  if (!HAS_FFMPEG) {
-    h = Math.min(h, 720);
-    return { ext: 'mp4', args: ['-f', `b[height<=${h}][ext=mp4]/b[height<=${h}]/b`] };
-  }
-
-  return {
-    ext: 'mp4',
-    args: [
-      '-f',
-      `bv*[height<=${h}][ext=mp4]+ba[ext=m4a]/bv*[height<=${h}]+ba/b[height<=${h}][ext=mp4]/b[height<=${h}]/b`,
-      '--merge-output-format', 'mp4',
-    ],
-  };
-}
-
-async function prepareFile(url, job, key, reqOpts) {
-  const target = path.join(CACHE_DIR, `${key}.${job.ext}`);
-
-  if (fs.existsSync(target) && fs.statSync(target).size > 0) return target;
-  if (inflight.has(key)) return inflight.get(key);
-
-  const template = path.join(CACHE_DIR, `${key}.%(ext)s`);
-
-  const attemptYtdlp = (extra = []) =>
-    new Promise((resolve, reject) => {
-      const args = [
-        ...extra,
-        ...job.args,
-        ...BASE_ARGS,
-        '--no-playlist',
-        '--no-warnings',
-        '--concurrent-fragments', '4',
-        '--retries', '2',
-        '--socket-timeout', '15',
-        '-o', template,
-        url,
-      ];
-
-      const child = spawn(YTDLP, args, { stdio: ['ignore', 'ignore', 'pipe'] });
-      let err = '';
-      child.stderr.on('data', d => { err += d.toString(); });
-
-      child.on('error', e => reject(e));
-      child.on('close', code => {
-        const exists = fs.existsSync(target) && fs.statSync(target).size > 0;
-        if (code !== 0 || !exists) {
-          const tail = err
-            .replace(/\x1b\[[0-9;]*m/g, '')
-            .split('\n')
-            .map(l => l.trim())
-            .filter(l => l && !l.startsWith('[') && !/% of/.test(l))
-            .slice(-3)
-            .join(' ');
-          return reject(new Error(tail || 'yt-dlp download failed'));
-        }
-        resolve(target);
-      });
-    });
-
-  const task = (async () => {
-    try {
-      return await attemptYtdlp(['--extractor-args', 'youtube:player_client=tv_embedded,mediaconnect']);
-    } catch {
-      const id = parseVideoId(url);
-      return await downloadViaFallback(id, reqOpts, target, key);
-    }
-  })()
-    .catch(err => {
-      for (const f of fs.readdirSync(CACHE_DIR)) {
-        if (f.startsWith(key)) fs.rmSync(path.join(CACHE_DIR, f), { force: true });
-      }
-      throw err;
-    })
-    .finally(() => inflight.delete(key));
-
-  inflight.set(key, task);
-  return task;
 }
 
 function sendFileWithRange(req, res, filePath, downloadName) {
@@ -565,6 +192,16 @@ function safeName(title, ext) {
   return `${base}.${ext}`;
 }
 
+function formatDuration(sec) {
+  const s = Math.max(0, Math.round(Number(sec) || 0));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const r = s % 60;
+  return h > 0
+    ? `${h}:${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`
+    : `${m}:${String(r).padStart(2, '0')}`;
+}
+
 /* ------------------------------------------------------------------ */
 /* routes                                                             */
 /* ------------------------------------------------------------------ */
@@ -573,8 +210,10 @@ app.get('/api/health', (_req, res) => {
   res.json({
     ok: true,
     service: 'ytpull-api',
-    by: 'Sahil Pathak',
-    fallbackEnabled: true,
+    engine: 'ytstream-rapidapi',
+    hasKey: Boolean(RAPIDAPI_KEY),
+    host: RAPIDAPI_HOST,
+    ffmpeg: HAS_FFMPEG,
     uptime: process.uptime(),
   });
 });
@@ -582,33 +221,34 @@ app.get('/api/health', (_req, res) => {
 app.get('/api/search', async (req, res) => {
   const q = String(req.query.q || '').trim();
   if (!q) return res.status(400).json({ error: 'Enter a song or video name.' });
+  if (!RAPIDAPI_KEY) {
+    return res.status(500).json({ error: 'RAPIDAPI_KEY is missing in Render Environment.' });
+  }
 
   try {
-    const raw = await spawnYtdlp(
-      [...BASE_ARGS, '--flat-playlist', '--dump-single-json', '--no-warnings', `ytsearch8:${q}`],
-      { timeoutMs: 18000 }
-    );
-    const parsed = JSON.parse(raw);
-    const results = (parsed.entries || [])
-      .filter(e => e && e.id)
-      .map(e => ({
-        id: e.id,
-        title: e.title || 'Untitled',
-        author: e.uploader || e.channel || '',
-        duration: e.duration || 0,
-        durationLabel: formatDuration(e.duration || 0),
-        views: e.view_count || 0,
-        thumbnail: `https://i.ytimg.com/vi/${e.id}/hqdefault.jpg`,
-        url: `https://www.youtube.com/watch?v=${e.id}`,
+    const apiUrl = `https://${RAPIDAPI_HOST}/search?query=${encodeURIComponent(q)}`;
+    const data = await fetchJson(apiUrl, {
+      headers: {
+        'x-rapidapi-key': RAPIDAPI_KEY,
+        'x-rapidapi-host': RAPIDAPI_HOST,
+      },
+    });
+    const list = (data.data || data.items || [])
+      .filter(i => i.type === 'video' || i.videoId)
+      .slice(0, 8)
+      .map(i => ({
+        id: i.videoId,
+        title: i.title || 'Untitled',
+        author: i.channelTitle || i.author || '',
+        duration: 0,
+        durationLabel: i.lengthText || '0:00',
+        views: Number(i.viewCount) || 0,
+        thumbnail: (i.thumbnail && i.thumbnail[0]?.url) || `https://i.ytimg.com/vi/${i.videoId}/hqdefault.jpg`,
+        url: `https://www.youtube.com/watch?v=${i.videoId}`,
       }));
-    return res.json({ results });
-  } catch {
-    try {
-      const results = await searchFallback(q);
-      return res.json({ results });
-    } catch (e2) {
-      return res.status(502).json({ error: cleanError(e2.message) });
-    }
+    return res.json({ results: list });
+  } catch (e) {
+    return res.status(502).json({ error: `Search failed: ${e.message}` });
   }
 });
 
@@ -620,90 +260,157 @@ app.get('/api/info', async (req, res) => {
   const id = parseVideoId(url);
 
   try {
-    const raw = await runYtdlp(['-J', '--no-playlist', '--no-warnings', url], { timeoutMs: 20000 });
-    const d = JSON.parse(raw);
-
+    const d = await ytstreamFetchInfo(id);
     const heights = new Set();
-    for (const f of d.formats || []) {
-      if (f.vcodec && f.vcodec !== 'none' && f.height) heights.add(f.height);
+    for (const f of [...(d.formats || []), ...(d.adaptiveFormats || [])]) {
+      if (f.height) heights.add(Number(f.height));
+      else if (f.qualityLabel) {
+        const h = parseInt(f.qualityLabel, 10);
+        if (h) heights.add(h);
+      }
     }
+    if (heights.size === 0) [1080, 720, 480, 360].forEach(h => heights.add(h));
 
     return res.json({
-      id: d.id,
-      title: d.title,
-      author: d.uploader || d.channel || '',
-      channelUrl: d.channel_url || '',
-      duration: d.duration || 0,
-      durationLabel: formatDuration(d.duration || 0),
-      views: d.view_count || 0,
-      likes: d.like_count || 0,
-      uploaded: d.upload_date || '',
+      id: d.id || id,
+      title: d.title || 'YouTube Video',
+      author: d.channelTitle || '',
+      channelUrl: d.channelId ? `https://www.youtube.com/channel/${d.channelId}` : '',
+      duration: Number(d.lengthSeconds) || 0,
+      durationLabel: formatDuration(d.lengthSeconds),
+      views: Number(d.viewCount) || 0,
+      likes: 0,
+      uploaded: d.publishDate || '',
       thumbnail:
-        d.thumbnail ||
-        `https://i.ytimg.com/vi/${d.id}/maxresdefault.jpg`,
+        (d.thumbnail && d.thumbnail[d.thumbnail.length - 1]?.url) ||
+        `https://i.ytimg.com/vi/${id}/maxresdefault.jpg`,
       heights: [...heights].sort((a, b) => b - a),
-      isLive: !!d.is_live,
+      isLive: Boolean(d.isLiveContent),
     });
-  } catch {
-    try {
-      const info = await getInfoFallback(id);
-      return res.json(info);
-    } catch (e2) {
-      return res.status(502).json({ error: cleanError(e2.message) });
-    }
+  } catch (e) {
+    return res.status(502).json({ error: e.message });
   }
 });
+
+const inflight = new Map();
 
 app.get('/api/download', async (req, res) => {
   const url = normalisedUrl(req.query.url);
   if (!url) return res.status(400).json({ error: 'Invalid YouTube link.' });
 
-  const type = req.query.type === 'audio' ? 'audio' : 'video';
-  const reqOpts = { type, height: req.query.height, bitrate: req.query.bitrate };
-  const job = buildJob(reqOpts);
-
   const id = parseVideoId(url);
+  const type = req.query.type === 'audio' ? 'audio' : 'video';
+  const height = Math.min(Math.max(parseInt(req.query.height, 10) || 720, 144), 2160);
+  const bitrate = Math.min(Math.max(parseInt(req.query.bitrate, 10) || 192, 48), 320);
+  const ext = type === 'audio' ? (HAS_FFMPEG ? 'mp3' : 'm4a') : 'mp4';
+
   const key = crypto
     .createHash('sha1')
-    .update(`${id}|${type}|${req.query.height || ''}|${req.query.bitrate || ''}`)
+    .update(`${id}|${type}|${height}|${bitrate}|${ext}`)
     .digest('hex')
     .slice(0, 20);
 
-  let title = 'video';
-  try {
-    const oe = await fetchJson(`https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v=${id}&format=json`, {}, 6000);
-    if (oe && oe.title) title = oe.title;
-  } catch {
-    /* cosmetic */
-  }
+  const target = path.join(CACHE_DIR, `${key}.${ext}`);
 
   try {
-    const file = await prepareFile(url, job, key, reqOpts);
-    sendFileWithRange(req, res, file, safeName(title, job.ext));
+    const d = await ytstreamFetchInfo(id);
+    const title = d.title || 'video';
+
+    if (fs.existsSync(target) && fs.statSync(target).size > 1024) {
+      return sendFileWithRange(req, res, target, safeName(title, ext));
+    }
+
+    if (inflight.has(key)) {
+      const f = await inflight.get(key);
+      return sendFileWithRange(req, res, f, safeName(title, ext));
+    }
+
+    const task = (async () => {
+      const formats = d.formats || [];
+      const adaptive = d.adaptiveFormats || [];
+
+      if (type === 'audio') {
+        const audioList = adaptive
+          .filter(f => f.url && f.mimeType && f.mimeType.startsWith('audio/'))
+          .sort((a, b) => (Number(b.bitrate) || 0) - (Number(a.bitrate) || 0));
+
+        const chosen = audioList[0];
+        if (!chosen || !chosen.url) {
+          throw new Error('No audio stream returned by YTStream for this video.');
+        }
+
+        if (HAS_FFMPEG) {
+          const rawAudio = path.join(CACHE_DIR, `${key}_raw.m4a`);
+          await downloadStreamToFile(chosen.url, rawAudio);
+          await runFfmpeg(['-i', rawAudio, '-vn', '-b:a', `${bitrate}k`, target]);
+          fs.rmSync(rawAudio, { force: true });
+        } else {
+          await downloadStreamToFile(chosen.url, target);
+        }
+        return target;
+      }
+
+      // Video download: prefer muxed MP4 <= requested height
+      const muxed = formats
+        .filter(f => f.url && f.mimeType && f.mimeType.includes('video/mp4'))
+        .sort((a, b) => (Number(b.height) || 0) - (Number(a.height) || 0));
+
+      const exactOrLower = muxed.find(f => (Number(f.height) || 0) <= height) || muxed[0];
+
+      if (exactOrLower && exactOrLower.url && (Number(exactOrLower.height) || 0) >= Math.min(height, 720)) {
+        await downloadStreamToFile(exactOrLower.url, target);
+        return target;
+      }
+
+      // High-res adaptive video + audio merge via ffmpeg
+      if (HAS_FFMPEG) {
+        const vList = adaptive
+          .filter(f => f.url && f.mimeType && f.mimeType.includes('video/mp4'))
+          .sort((a, b) => (Number(b.height) || 0) - (Number(a.height) || 0));
+        const aList = adaptive
+          .filter(f => f.url && f.mimeType && f.mimeType.startsWith('audio/'))
+          .sort((a, b) => (Number(b.bitrate) || 0) - (Number(a.bitrate) || 0));
+
+        const vPick = vList.find(f => (Number(f.height) || 0) <= height) || vList[0];
+        const aPick = aList[0];
+        if (vPick && aPick) {
+          const rawV = path.join(CACHE_DIR, `${key}_v.mp4`);
+          const rawA = path.join(CACHE_DIR, `${key}_a.m4a`);
+          await Promise.all([
+            downloadStreamToFile(vPick.url, rawV),
+            downloadStreamToFile(aPick.url, rawA),
+          ]);
+          await runFfmpeg(['-i', rawV, '-i', rawA, '-c', 'copy', target]);
+          fs.rmSync(rawV, { force: true });
+          fs.rmSync(rawA, { force: true });
+          return target;
+        }
+      }
+
+      if (exactOrLower && exactOrLower.url) {
+        await downloadStreamToFile(exactOrLower.url, target);
+        return target;
+      }
+
+      throw new Error('No playable MP4 stream returned by YTStream for this video.');
+    })()
+      .catch(err => {
+        for (const f of fs.readdirSync(CACHE_DIR)) {
+          if (f.startsWith(key)) fs.rmSync(path.join(CACHE_DIR, f), { force: true });
+        }
+        throw err;
+      })
+      .finally(() => inflight.delete(key));
+
+    inflight.set(key, task);
+    const file = await task;
+    return sendFileWithRange(req, res, file, safeName(title, ext));
   } catch (e) {
-    if (!res.headersSent) res.status(502).json({ error: cleanError(e.message) });
+    if (!res.headersSent) {
+      return res.status(502).json({ error: e.message || 'Download failed.' });
+    }
   }
 });
-
-function cleanError(msg) {
-  const m = String(msg || '').replace(/\x1b\[[0-9;]*m/g, '');
-  if (/Private video|unavailable|removed/i.test(m)) return 'This video is private or unavailable.';
-  return m.slice(0, 300) || 'Something went wrong.';
-}
-
-function formatDuration(sec) {
-  const s = Math.max(0, Math.round(sec));
-  const h = Math.floor(s / 3600);
-  const m = Math.floor((s % 3600) / 60);
-  const r = s % 60;
-  return h > 0
-    ? `${h}:${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`
-    : `${m}:${String(r).padStart(2, '0')}`;
-}
-
-/* ------------------------------------------------------------------ */
-/* cache cleaner                                                      */
-/* ------------------------------------------------------------------ */
 
 function sweepCache() {
   const now = Date.now();
@@ -717,10 +424,6 @@ function sweepCache() {
 sweepCache();
 setInterval(sweepCache, 1000 * 60 * 30).unref();
 
-/* ------------------------------------------------------------------ */
-/* the website itself — same server, same port, one URL               */
-/* ------------------------------------------------------------------ */
-
 if (fs.existsSync(DIST)) {
   app.use(express.static(DIST, { maxAge: '1h', index: false }));
   app.get(/^\/(?!api\/).*/, (_req, res) => {
@@ -733,14 +436,13 @@ if (fs.existsSync(DIST)) {
       .type('html')
       .send(
         '<pre style="font:14px monospace;padding:24px;background:#08080b;color:#e8e8ee">' +
-          'YTPull API is running.\n\nBut the website has not been built yet.\n\n' +
-          'Run:\n  npm install\n  npm run build\n  npm start\n\n-Created by Sahil Pathak</pre>'
+          'YTPull API (YTStream) is running.\n-Created by Sahil Pathak</pre>'
       );
   });
 }
 
 app.listen(PORT, () => {
-  console.log(`\n  YTPull running on http://localhost:${PORT}`);
-  console.log(`  yt-dlp: ${YTDLP}  |  ffmpeg: ${HAS_FFMPEG ? 'yes' : 'no (max 720p, m4a audio)'}`);
+  console.log(`\n  YTPull (YTStream) running on http://localhost:${PORT}`);
+  console.log(`  RapidAPI host: ${RAPIDAPI_HOST}  |  Key loaded: ${Boolean(RAPIDAPI_KEY)}  |  ffmpeg: ${HAS_FFMPEG ? 'yes' : 'no'}`);
   console.log(`  Created by Sahil Pathak\n`);
 });
