@@ -1,10 +1,10 @@
 /**
- * YTPull API — Zero-Error Edition (RapidAPI Audio + Cobalt Video + Fallback)
- * --------------------------------------------------------------------------
- * - Audio: uses confirmed RapidAPI /get_m4a_download_link/{videoId}
- * - Video: uses Cobalt public API for direct MP4, falls back cleanly to M4A
- * - Removes non-existent RapidAPI video endpoints to eliminate 404/error screens
- * - 90s timeout to prevent "This operation was aborted"
+ * YTPull API — Turbo v7 (Parallel Race + In-Memory Cache + Direct Redirect)
+ * -------------------------------------------------------------------------
+ * - Eliminates 50s white-screen hang by racing Cobalt APIs with 6s timeout
+ * - Uses in-memory cache (8 min) for instant repeat downloads
+ * - Direct 302 redirect to CDN so downloads run at full device 5G speed
+ * - Keeps strict MIME headers on proxied responses to avoid Android .bin
  *
  * Created by Sahil Pathak
  * GitHub: https://github.com/spathakji346-boop/ytpull-sahil
@@ -30,6 +30,31 @@ const ALLOWED_ORIGIN = process.env.ALLOWED_ORIGIN || '*';
 const app = express();
 app.use(cors({ origin: ALLOWED_ORIGIN }));
 app.use(express.json({ limit: '16kb' }));
+
+/* ------------------------------------------------------------------ */
+/* fast in-memory cache (8 minutes TTL)                               */
+/* ------------------------------------------------------------------ */
+
+const CACHE_TTL_MS = 8 * 60 * 1000;
+const dlCache = new Map();
+
+function getCached(key) {
+  const entry = dlCache.get(key);
+  if (!entry) return null;
+  if (Date.now() > entry.exp) {
+    dlCache.delete(key);
+    return null;
+  }
+  return entry.val;
+}
+
+function setCached(key, val) {
+  dlCache.set(key, { val, exp: Date.now() + CACHE_TTL_MS });
+  if (dlCache.size > 200) {
+    const firstKey = dlCache.keys().next().value;
+    dlCache.delete(firstKey);
+  }
+}
 
 /* ------------------------------------------------------------------ */
 /* helpers                                                            */
@@ -70,7 +95,7 @@ function normalisedUrl(raw) {
   return id ? `https://www.youtube.com/watch?v=${id}` : null;
 }
 
-async function fetchJson(url, options = {}, timeoutMs = 90000) {
+async function fetchJson(url, options = {}, timeoutMs = 45000) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -104,7 +129,7 @@ async function getAudioFromRapidApi(id) {
         'x-rapidapi-host': RAPIDAPI_HOST,
       },
     },
-    90000
+    45000
   );
   const fileUrl = data?.file || data?.reserved_file || data?.url || data?.link;
   if (!fileUrl) {
@@ -117,15 +142,17 @@ async function getAudioFromRapidApi(id) {
   };
 }
 
-async function getVideoFromCobalt(ytUrl, height = 360) {
+// Races multiple Cobalt instances in parallel with a tight 6s timeout
+async function getVideoFromCobaltFast(ytUrl, height = 360) {
   const endpoints = [
     'https://api.cobalt.tools/',
     'https://cobalt-api.kwiatekmiki.com/',
   ];
-  for (const ep of endpoints) {
+
+  const attempt = async (ep) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 6000);
     try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 25000);
       const res = await fetch(ep, {
         method: 'POST',
         signal: controller.signal,
@@ -140,17 +167,22 @@ async function getVideoFromCobalt(ytUrl, height = 360) {
           downloadMode: 'auto',
         }),
       });
-      clearTimeout(timer);
-      if (!res.ok) continue;
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
       if (data?.url) {
         return { url: data.url, fallbackUrl: null, ext: 'mp4' };
       }
-    } catch {
-      /* try next endpoint */
+      throw new Error('No URL in Cobalt response');
+    } finally {
+      clearTimeout(timer);
     }
+  };
+
+  try {
+    return await Promise.any(endpoints.map(attempt));
+  } catch {
+    return null;
   }
-  return null;
 }
 
 function formatDuration(sec) {
@@ -171,9 +203,10 @@ app.get('/api/health', (_req, res) => {
   res.json({
     ok: true,
     service: 'ytpull-api',
-    engine: 'rapidapi-cobalt-v5',
+    engine: 'turbo-v7-parallel-redirect',
     hasKey: Boolean(RAPIDAPI_KEY),
     host: RAPIDAPI_HOST,
+    cacheSize: dlCache.size,
     uptime: process.uptime(),
   });
 });
@@ -185,7 +218,7 @@ app.get('/api/search', async (req, res) => {
   try {
     const searchUrl = `https://www.youtube.com/results?search_query=${encodeURIComponent(q)}`;
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 15000);
+    const timer = setTimeout(() => controller.abort(), 12000);
     const resp = await fetch(searchUrl, {
       signal: controller.signal,
       headers: {
@@ -251,7 +284,7 @@ app.get('/api/info', async (req, res) => {
 
   try {
     const oembedUrl = `https://www.youtube.com/oembed?url=${encodeURIComponent(url)}&format=json`;
-    const meta = await fetchJson(oembedUrl, {}, 15000);
+    const meta = await fetchJson(oembedUrl, {}, 10000);
 
     return res.json({
       id,
@@ -286,18 +319,27 @@ app.get('/api/download', async (req, res) => {
       .trim()
       .slice(0, 80) || 'ytpull';
 
+  const cacheKey = `${id}:${type}:${type === 'video' ? height : 'audio'}`;
+
   try {
-    let dl = null;
+    let dl = getCached(cacheKey);
 
-    if (type === 'video') {
-      dl = await getVideoFromCobalt(url, height);
-    }
-
-    // Audio request OR video fallback if Cobalt is busy
     if (!dl) {
-      dl = await getAudioFromRapidApi(id);
+      if (type === 'video') {
+        dl = await getVideoFromCobaltFast(url, height);
+      }
+      if (!dl) {
+        dl = await getAudioFromRapidApi(id);
+      }
+      setCached(cacheKey, dl);
     }
 
+    // Fast path: direct 302 redirect to CDN (full phone 5G speed, no Render bottleneck)
+    if (req.query.proxy !== '1' && dl.url) {
+      return res.redirect(302, dl.url);
+    }
+
+    // Optional proxy fallback with strict MIME headers to prevent Android .bin
     let upstream = await fetch(dl.url, {
       headers: {
         'User-Agent':
@@ -318,15 +360,13 @@ app.get('/api/download', async (req, res) => {
       return res.redirect(302, dl.fallbackUrl || dl.url);
     }
 
-    const contentType =
-      dl.ext === 'mp4'
-        ? 'video/mp4'
-        : dl.ext === 'mp3'
-          ? 'audio/mpeg'
-          : upstream.headers.get('content-type') || 'audio/mp4';
+    const isMp4 = dl.ext === 'mp4';
+    const contentType = isMp4 ? 'video/mp4' : dl.ext === 'mp3' ? 'audio/mpeg' : 'audio/mp4';
+    const finalExt = isMp4 ? 'mp4' : dl.ext === 'mp3' ? 'mp3' : 'm4a';
 
     res.setHeader('Content-Type', contentType);
-    res.setHeader('Content-Disposition', `attachment; filename="${rawTitle}.${dl.ext}"`);
+    res.setHeader('Content-Disposition', `attachment; filename="${rawTitle}.${finalExt}"`);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
 
     const len = upstream.headers.get('content-length');
     if (len) res.setHeader('Content-Length', len);
@@ -349,12 +389,12 @@ if (fs.existsSync(DIST)) {
       .type('html')
       .send(
         '<pre style="font:14px monospace;padding:24px;background:#08080b;color:#e8e8ee">' +
-          'YTPull API (RapidAPI + Cobalt v5) is running.\n-Created by Sahil Pathak</pre>'
+          'YTPull API (Turbo v7) is running.\n-Created by Sahil Pathak</pre>'
       );
   });
 }
 
 app.listen(PORT, () => {
-  console.log(`\n  YTPull (RapidAPI + Cobalt v5) running on http://localhost:${PORT}`);
+  console.log(`\n  YTPull (Turbo v7) running on http://localhost:${PORT}`);
   console.log(`  RapidAPI host: ${RAPIDAPI_HOST}  |  Key loaded: ${Boolean(RAPIDAPI_KEY)}\n`);
 });
