@@ -16,7 +16,7 @@ import {
 } from 'lucide-react'
 import type { VideoInfo } from '../lib/api'
 import { formatViews } from '../lib/api'
-import { downloadWithProgress, prettyBytes, type Progress } from '../lib/download'
+import { prettyBytes, type Progress } from '../lib/download'
 
 type Props = {
   info: VideoInfo
@@ -68,28 +68,21 @@ export function ResultCard({ info, onToast }: Props) {
     })
     const url = `/api/download?${params.toString()}`
 
-    const ctrl = new AbortController()
-    abortRef.current = ctrl
     setProg({ phase: 'preparing', loaded: 0, total: null, speed: 0 })
 
-    try {
-      await downloadWithProgress(url, filename, setProg, ctrl.signal)
-      onToast(`Saved ${filename}`, 'ok')
-      setTimeout(() => setProg(null), 3500)
-    } catch (e: unknown) {
-      setProg(null)
-      if ((e as { name?: string })?.name === 'AbortError') {
-        onToast('Download cancelled.', 'ok')
-      } else {
-        onToast((e as Error)?.message || 'Download failed.', 'error')
-      }
-    } finally {
-      abortRef.current = null
-    }
+    // Direct browser navigation avoids CORS "Failed to fetch" on 302 redirects
+    window.location.href = url
+    onToast(`Starting ${filename}...`, 'ok')
+
+    setTimeout(() => {
+      setProg({ phase: 'done', loaded: 0, total: null, speed: 0 })
+      setTimeout(() => setProg(null), 2500)
+    }, 1500)
   }
 
   const cancel = () => {
     abortRef.current?.abort()
+    setProg(null)
   }
 
   const pct =
@@ -278,12 +271,12 @@ export function ResultCard({ info, onToast }: Props) {
                 {prog.phase === 'done' ? (
                   <>
                     <CheckCircle2 className="h-4 w-4 text-emerald-400" />
-                    Download complete
+                    Download started
                   </>
                 ) : prog.phase === 'preparing' ? (
                   <>
                     <Loader2 className="h-4 w-4 animate-spin text-rose-400" />
-                    Server is preparing your file…
+                    Starting direct download…
                   </>
                 ) : (
                   <>
@@ -326,7 +319,7 @@ export function ResultCard({ info, onToast }: Props) {
             {busy ? (
               <>
                 <Loader2 className="h-4 w-4 animate-spin" />
-                {prog?.phase === 'preparing' ? 'Preparing…' : 'Downloading…'}
+                {prog?.phase === 'preparing' ? 'Starting…' : 'Downloading…'}
               </>
             ) : (
               <>
@@ -353,8 +346,7 @@ export function ResultCard({ info, onToast }: Props) {
         </div>
 
         <p className="mt-3 text-[11px] leading-relaxed text-zinc-500">
-          First click warms the file up — YouTube streams it to the server, then it flies to
-          you. Grabbing the same video again is instant.
+          Direct download opens the media stream directly in your browser so it skips server blocks.
         </p>
       </div>
     </motion.div>
